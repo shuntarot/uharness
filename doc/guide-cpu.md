@@ -10,6 +10,7 @@ prompt, PCIe, `serve`) is in [guide-hio.md](guide-hio.md); the `dmi`,
 - [`hio cpu halt`, `step`, `regs`: debug the CPU](#hio-cpu-halt-step-regs-debug-the-cpu)
 - [`hio trace`: the last instructions](#hio-trace-the-last-instructions)
 - [`hio count`: count instructions and mark two counts](#hio-count-count-instructions-and-mark-two-counts)
+- [Many runs: `cpu wait` and `count status --append`](#many-runs-cpu-wait-and-count-status---append)
 - [`hio cpu save` and `restore`: keep a state, go back to it](#hio-cpu-save-and-restore-keep-a-state-go-back-to-it)
 
 ## `hio cpu boot` and `cpu console`: run firmware
@@ -243,6 +244,45 @@ inactive one takes only `dmactive` from the harness's write. Give it its own
 hart stops a few instructions after the
 mark; `minstret` says how many. `hio cpu` then works on the halted harts as
 usual.
+
+## Many runs: `cpu wait` and `count status --append`
+
+A shell loop runs one interval after another; each `hio` adds one record:
+
+```bash
+for i in 1 2 3; do
+  hio count start --start 20000000 --end 120000000
+  hio cpu boot --timeout 600 linux.elf
+  hio count status --append result.csv --tag bench=gcc --tag interval=$i
+done
+```
+
+`cpu boot` returns when the program exits (`tohost` or the up channel
+`hio-exit`). For a hart that is resumed instead, `hio cpu wait [<elf>]`
+waits: it ends with status 0 when the hart halts (a hart halted already
+counts), with the program's own status when it exits, and with 124 when
+`--timeout` (seconds) runs out. It prints the program's RTT output and does
+not read the keyboard. Without the ELF it waits for a halt only.
+
+```bash
+hio cpu restore ck --resume
+hio cpu wait --timeout 600 prog.elf
+```
+
+`--append` takes a `.csv` or a `.jsonl` file (one JSON object per line). The
+tags come first, in the order given, then:
+
+| column | |
+|---|---|
+| `time` | seconds since 1970 (UTC) |
+| `bundle` | the `count` bundle |
+| `count`, `cycles` | the totals |
+| `start`, `end` | the marks, in counts (empty when not set) |
+| `start_cycle`, `start_count`, `end_cycle`, `end_count` | the cycle and the count at each mark (empty when not reached) |
+| `cycles_between`, `count_between` | from the first mark to the second (empty unless both were reached) |
+
+A new or empty CSV file gets the header. A file whose header differs (other
+tags) is refused, and nothing is added. Empty fields are `null` in JSON.
 
 ## `hio cpu save` and `restore`: keep a state, go back to it
 

@@ -120,8 +120,8 @@ pub module corebus2axi::<PKG: $std::axi4_prototype> #(
         axi.awid     = {is_np, i_mid};
         axi.awaddr   = i_maddr;
         axi.awlen    = beats_m1[7:0];
-        axi.awsize   = size_c;
-        axi.awburst  = 2'b01;
+        axi.awsize   = size_c as $std::axi4_config::axsize_variants;
+        axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.awcache  = 0;
         axi.awprot   = 0;
         axi.awlock   = 0;
@@ -133,8 +133,8 @@ pub module corebus2axi::<PKG: $std::axi4_prototype> #(
         axi.arid     = {1'b0, i_mid};
         axi.araddr   = i_maddr;
         axi.arlen    = beats_m1[7:0];
-        axi.arsize   = size_c;
-        axi.arburst  = 2'b01;
+        axi.arsize   = size_c as $std::axi4_config::axsize_variants;
+        axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.arcache  = 0;
         axi.arprot   = 0;
         axi.arlock   = 0;

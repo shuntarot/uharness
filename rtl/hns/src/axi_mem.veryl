@@ -101,7 +101,7 @@ pub module axi_mem::<PKG: $std::axi4_prototype> #(
                     w_busy     = 0;
                     axi.bvalid = 1;
                     axi.bid    = id;
-                    axi.bresp  = 2'b00;
+                    axi.bresp  = $std::axi4_config::resp_variants::OKAY;
                 } else {
                     index = index + 1;
                 }
@@ -110,7 +110,7 @@ pub module axi_mem::<PKG: $std::axi4_prototype> #(
             if r_busy && !axi.rvalid {
                 axi.rvalid = 1;
                 axi.rid    = id;
-                axi.rresp  = 2'b00;
+                axi.rresp  = $std::axi4_config::resp_variants::OKAY;
                 axi.rlast  = left == 0;
             }
         }

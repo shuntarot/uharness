@@ -203,8 +203,8 @@ module test_hostmem {
         bus.rready  = w_phase == 2;
 
         // Unused by `hns::hostmem`, but every master output needs a driver.
-        bus.awsize   = 3'd5;
-        bus.awburst  = 2'b01;
+        bus.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_32;
+        bus.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         bus.awlock   = 0;
         bus.awcache  = 0;
         bus.awprot   = 0;
@@ -212,8 +212,8 @@ module test_hostmem {
         bus.awregion = 0;
         bus.awuser   = 0;
         bus.wuser    = 0;
-        bus.arsize   = 3'd5;
-        bus.arburst  = 2'b01;
+        bus.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_32;
+        bus.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         bus.arlock   = 0;
         bus.arcache  = 0;
         bus.arprot   = 0;

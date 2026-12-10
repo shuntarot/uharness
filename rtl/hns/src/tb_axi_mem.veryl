@@ -100,8 +100,8 @@ module test_axi_mem {
     // The other master signals. The stand-in ignores them, but they must not
     // be left undriven.
     always_comb {
-        bus.awsize   = 3'd2;
-        bus.awburst  = 2'b01;
+        bus.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        bus.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         bus.awcache  = 0;
         bus.awprot   = 0;
         bus.awlock   = 0;
@@ -109,8 +109,8 @@ module test_axi_mem {
         bus.awregion = 0;
         bus.awuser   = 0;
         bus.wuser    = 0;
-        bus.arsize   = 3'd2;
-        bus.arburst  = 2'b01;
+        bus.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        bus.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         bus.arcache  = 0;
         bus.arprot   = 0;
         bus.arlock   = 0;

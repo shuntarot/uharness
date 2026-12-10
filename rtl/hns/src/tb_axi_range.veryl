@@ -121,8 +121,8 @@ module test_axi_range {
     }
 
     always_comb {
-        dut_bus.awsize   = 3'd2;
-        dut_bus.awburst  = 2'b01;
+        dut_bus.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        dut_bus.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         dut_bus.awid     = 1;
         dut_bus.awcache  = 0;
         dut_bus.awprot   = 0;
@@ -132,8 +132,8 @@ module test_axi_range {
         dut_bus.awuser   = 0;
         dut_bus.wstrb    = 4'hf;
         dut_bus.wuser    = 0;
-        dut_bus.arsize   = 3'd2;
-        dut_bus.arburst  = 2'b01;
+        dut_bus.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        dut_bus.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         dut_bus.arid     = 2;
         dut_bus.arcache  = 0;
         dut_bus.arprot   = 0;

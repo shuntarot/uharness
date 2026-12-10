@@ -334,8 +334,8 @@ module dut_top (
     always_comb {
         axi.awvalid  = 0;
         axi.awaddr   = 0;
-        axi.awsize   = 0;
-        axi.awburst  = 0;
+        axi.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_1;
+        axi.awburst  = $std::axi4_config::axburst_variants::FIXED_BURST;
         axi.awcache  = 0;
         axi.awprot   = 0;
         axi.awid     = 0;
@@ -352,8 +352,8 @@ module dut_top (
         axi.bready   = 0;
         axi.arvalid  = 0;
         axi.araddr   = 0;
-        axi.arsize   = 0;
-        axi.arburst  = 0;
+        axi.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_1;
+        axi.arburst  = $std::axi4_config::axburst_variants::FIXED_BURST;
         axi.arcache  = 0;
         axi.arprot   = 0;
         axi.arid     = 0;

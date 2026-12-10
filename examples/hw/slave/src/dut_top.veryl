@@ -121,13 +121,13 @@ module dut_top (
         axi.awready = !w_open && !b_out;
         axi.wready  = w_open;
         axi.bvalid  = b_out;
-        axi.bresp   = 2'b00;
+        axi.bresp   = $std::axi4_config::resp_variants::OKAY;
         axi.bid     = bid;
         axi.buser   = 0;
         axi.arready = r_wait == 0 && !r_out;
         axi.rvalid  = r_out;
         axi.rdata   = r_data;
-        axi.rresp   = 2'b00;
+        axi.rresp   = $std::axi4_config::resp_variants::OKAY;
         axi.rid     = rid;
         axi.rlast   = 1;
         axi.ruser   = 0;

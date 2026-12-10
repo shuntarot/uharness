@@ -14,7 +14,7 @@ use std::env;
 use std::path::PathBuf;
 
 use veryl::incremental::OutputIntent;
-use veryl::pipeline::{self, AnalyzeOptions};
+use veryl::pipeline::{self, AnalyzeOptions, ExportStep};
 use veryl_analyzer::ir::Ir;
 use veryl_metadata::Metadata;
 
@@ -35,6 +35,7 @@ fn main() -> miette::Result<()> {
         output_intent: OutputIntent::Never,
         incremental: false,
         fail_fast: false,
+        export: ExportStep::None,
     };
     let mut ir = Ir::default();
     let _ = pipeline::analyze(&metadata, &paths, options, Some(&mut ir), None)?;

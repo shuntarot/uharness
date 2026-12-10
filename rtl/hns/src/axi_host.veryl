@@ -96,8 +96,8 @@ pub module axi_host::<PKG: $std::axi4_prototype> #(
         axi.awvalid  = w_busy & ~aw_done;
         axi.awaddr   = w_addr;
         axi.awlen    = 0;
-        axi.awsize   = size_c;
-        axi.awburst  = 2'b01;
+        axi.awsize   = size_c as $std::axi4_config::axsize_variants;
+        axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.awcache  = 0;
         axi.awprot   = 0;
         axi.awid     = 0;
@@ -117,8 +117,8 @@ pub module axi_host::<PKG: $std::axi4_prototype> #(
         axi.arvalid  = r_busy & ~ar_done;
         axi.araddr   = r_addr;
         axi.arlen    = 0;
-        axi.arsize   = size_c;
-        axi.arburst  = 2'b01;
+        axi.arsize   = size_c as $std::axi4_config::axsize_variants;
+        axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.arcache  = 0;
         axi.arprot   = 0;
         axi.arid     = 0;

@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use miette::Diagnostic;
 use thiserror::Error;
 use veryl::incremental::OutputIntent;
-use veryl::pipeline::{self, AnalyzeOptions};
+use veryl::pipeline::{self, AnalyzeOptions, ExportStep};
 use veryl_analyzer::ir::{Component, Ir, Module as IrModule};
 use veryl_analyzer::namespace::Namespace;
 use veryl_analyzer::symbol::{ClockDomain, Direction, ParameterKind, SymbolKind};
@@ -370,7 +370,10 @@ impl From<&ClockDomain> for Domain {
         match x {
             ClockDomain::Explicit(id) => Domain::Explicit(domain_name(*id)),
             ClockDomain::Inferred(id) => Domain::Inferred(domain_name(*id)),
-            ClockDomain::Implicit => Domain::Implicit,
+            // `Inferable` is for variables, `let`s and instances: the default
+            // domain until an assignment names one. A port is `Implicit`, but
+            // the meaning is the same.
+            ClockDomain::Implicit | ClockDomain::Inferable => Domain::Implicit,
             ClockDomain::None => Domain::None,
         }
     }
@@ -514,6 +517,8 @@ pub fn analyze(metadata: &mut Metadata) -> miette::Result<Ir> {
         incremental: false,
         // Report every error at once, so the user can fix them all in one pass.
         fail_fast: false,
+        // Nothing is written, exported items included.
+        export: ExportStep::None,
     };
 
     let mut ir = Ir::default();

@@ -57,7 +57,7 @@ enough (`--serial 8107`).
 | `memtest <bundle>` | write a pattern and read it back; **the contents are lost** |
 | `drain <bundle>` | empty a `host_poll_fifo`, oldest first; `--text` prints 8-bit entries as text, such as a serial output |
 | `trace …` | a `trace` ring: `start`, `stop`, `status`, `dump`; see [`hio trace`](guide-cpu.md#hio-trace-the-last-instructions) |
-| `count …` | a `count`: `start`, `stop`, `status`; see [`hio count`](guide-cpu.md#hio-count-count-instructions-and-mark-two-counts) |
+| `count …` | a `count`: `start`, `stop`, `status` (`--append` adds a record to a file); see [`hio count`](guide-cpu.md#hio-count-count-instructions-and-mark-two-counts) |
 | `dump` | read every register |
 | `reset` | reset the DUT only; `--hold` / `--release` keep it in reset |
 | `bench` | how fast the window is; `<region> --both` measures writes too; `--suite` measures everything; see [`hio bench`](#hio-bench-how-fast) |
@@ -69,7 +69,7 @@ enough (`--serial 8107`).
 | `dna` | the FPGA's DNA, its unique ID |
 | `dap …` | the Zynq-7000 PS's memory, through the ARM DAP: `info`, `read`, `write`, `ps7-init` |
 | `completions <shell>` | a shell completion script |
-| `cpu …` | firmware and the CPU: `boot`, `console`, the Debug Module (`halt`, `step`, `regs`, `break`, `mem`, `catch`, …), `save` and `restore`; see [guide-cpu.md](guide-cpu.md) |
+| `cpu …` | firmware and the CPU: `boot`, `console`, the Debug Module (`halt`, `step`, `regs`, `break`, `mem`, `catch`, …), `save`, `restore` and `wait`; see [guide-cpu.md](guide-cpu.md) |
 
 `hio --help` shows the common commands and options. `hio --list` lists every
 command, and `hio help options` explains every option, the probe settings

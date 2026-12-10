@@ -246,8 +246,8 @@ module test_dma_share {
     }
 
     always_comb {
-        ebus.awsize   = 3'd2;
-        ebus.awburst  = 2'b01;
+        ebus.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        ebus.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         ebus.awid     = 1;
         ebus.awlen    = 0;
         ebus.awcache  = 0;
@@ -259,8 +259,8 @@ module test_dma_share {
         ebus.wstrb    = 4'hf;
         ebus.wlast    = 1;
         ebus.wuser    = 0;
-        ebus.arsize   = 3'd2;
-        ebus.arburst  = 2'b01;
+        ebus.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        ebus.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         ebus.arid     = 2;
         ebus.arlen    = 0;
         ebus.arcache  = 0;

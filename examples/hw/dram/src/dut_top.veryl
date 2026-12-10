@@ -74,8 +74,8 @@ module dut_top (
         axi.awvalid  = (phase == WRITE) & ~aw_done;
         axi.awaddr   = addr_q;
         axi.awlen    = 0;
-        axi.awsize   = 3'd2;
-        axi.awburst  = 2'b01;
+        axi.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.awcache  = 0;
         axi.awprot   = 0;
         axi.awid     = 0;
@@ -95,8 +95,8 @@ module dut_top (
         axi.arvalid  = (phase == READ) & ~ar_done;
         axi.araddr   = addr_q;
         axi.arlen    = 0;
-        axi.arsize   = 3'd2;
-        axi.arburst  = 2'b01;
+        axi.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.arcache  = 0;
         axi.arprot   = 0;
         axi.arid     = 0;

@@ -52,8 +52,8 @@ module test_axi_fence {
     );
 
     always_comb {
-        mst.awsize   = 3'd2;
-        mst.awburst  = 2'b01;
+        mst.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        mst.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         mst.awcache  = 0;
         mst.awprot   = 0;
         mst.awlock   = 0;
@@ -62,8 +62,8 @@ module test_axi_fence {
         mst.awuser   = 0;
         mst.awid     = 1;
         mst.wuser    = 0;
-        mst.arsize   = 3'd2;
-        mst.arburst  = 2'b01;
+        mst.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        mst.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         mst.arcache  = 0;
         mst.arprot   = 0;
         mst.arlock   = 0;
