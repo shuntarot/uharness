@@ -68,8 +68,8 @@ module test_axi_host {
 
     // The DUT master signals that take no part in the handshake.
     always_comb {
-        dut_axi.awsize   = 3'd2;
-        dut_axi.awburst  = 2'b01;
+        dut_axi.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        dut_axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         dut_axi.awcache  = 0;
         dut_axi.awprot   = 0;
         dut_axi.awlock   = 0;
@@ -77,8 +77,8 @@ module test_axi_host {
         dut_axi.awregion = 0;
         dut_axi.awuser   = 0;
         dut_axi.wuser    = 0;
-        dut_axi.arsize   = 3'd2;
-        dut_axi.arburst  = 2'b01;
+        dut_axi.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        dut_axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         dut_axi.arcache  = 0;
         dut_axi.arprot   = 0;
         dut_axi.arlock   = 0;

@@ -148,12 +148,16 @@ pub module axi2xfer::<PKG: $std::axi4_prototype> #(
         if r_state == RState::DATA {
             s_axi.rvalid = i_rd_valid;
             s_axi.rdata  = if i_rd_error ? 0 : i_rd_data;
-            s_axi.rresp  = if i_rd_error ? 2'b10 : 2'b00;
+            s_axi.rresp  = if i_rd_error ?
+                $std::axi4_config::resp_variants::SLVERR
+            :
+                $std::axi4_config::resp_variants::OKAY
+            ;
             s_axi.rlast  = i_rd_last && !r_two;
         } else {
             s_axi.rvalid = r_state == RState::BAD;
             s_axi.rdata  = 0;
-            s_axi.rresp  = 2'b10;
+            s_axi.rresp  = $std::axi4_config::resp_variants::SLVERR;
             s_axi.rlast  = r_left == 0;
         }
         o_rd_ready = r_state == RState::DATA && s_axi.rready;
@@ -257,7 +261,7 @@ pub module axi2xfer::<PKG: $std::axi4_prototype> #(
 
         s_axi.bvalid = w_state == WState::RESP;
         s_axi.bid    = w_id;
-        s_axi.bresp  = if w_err ? 2'b10 : 2'b00;
+        s_axi.bresp  = if w_err ? $std::axi4_config::resp_variants::SLVERR : $std::axi4_config::resp_variants::OKAY;
         s_axi.buser  = 0;
     }
 

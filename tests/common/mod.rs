@@ -18,7 +18,7 @@ pub fn veryl_check(project: &Path) -> Result<(), String> {
     std::thread::spawn(move || {
         let mut metadata = veryl_metadata::Metadata::load(&toml)
             .map_err(|e| format!("{}: {e:?}", toml.display()))?;
-        veryl::cmd_check::CmdCheck::new(veryl::OptCheck { files: Vec::new() })
+        veryl::cmd_check::CmdCheck::new(veryl::OptCheck::default())
             .exec(&mut metadata)
             .map(|_| ())
             .map_err(|e| format!("{e:?}"))

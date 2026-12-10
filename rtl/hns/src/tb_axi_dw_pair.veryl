@@ -40,8 +40,8 @@ module test_axi_dw_pair {
     );
 
     always_comb {
-        nar.awsize   = 3'd5; // 32 bytes = the full master width
-        nar.awburst  = 2'b01;
+        nar.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_32; // 32 bytes = the full master width
+        nar.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         nar.awcache  = 0;
         nar.awprot   = 0;
         nar.awlock   = 0;
@@ -49,8 +49,8 @@ module test_axi_dw_pair {
         nar.awregion = 0;
         nar.awuser   = 0;
         nar.wuser    = 0;
-        nar.arsize   = 3'd5;
-        nar.arburst  = 2'b01;
+        nar.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_32;
+        nar.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         nar.arcache  = 0;
         nar.arprot   = 0;
         nar.arlock   = 0;

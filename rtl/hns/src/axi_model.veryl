@@ -234,7 +234,7 @@ pub module axi_model::<PKG: $std::axi4_prototype> #(
         rq_pop       = r_out;
         s_axi.rvalid = r_due && r_tok;
         s_axi.rdata  = rq_out[DW - 1:0];
-        s_axi.rresp  = rq_out[DW + 1:DW];
+        s_axi.rresp  = rq_out[DW + 1:DW] as $std::axi4_config::resp_variants;
         s_axi.rid    = rq_out[DW + 2 + IDW - 1:DW + 2];
         s_axi.rlast  = rq_out[DW + 2 + IDW];
         s_axi.ruser  = rq_out[DW + 3 + IDW + RUW - 1:DW + 3 + IDW];
@@ -244,7 +244,7 @@ pub module axi_model::<PKG: $std::axi4_prototype> #(
         bq_in        = {if b_hit ? wt[b_at] : now, m_axi.buser, m_axi.bid, m_axi.bresp};
         bq_pop       = b_out;
         s_axi.bvalid = b_due;
-        s_axi.bresp  = bq_out[1:0];
+        s_axi.bresp  = bq_out[1:0] as $std::axi4_config::resp_variants;
         s_axi.bid    = bq_out[2 + IDW - 1:2];
         s_axi.buser  = bq_out[2 + IDW + BUW - 1:2 + IDW];
     }

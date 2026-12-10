@@ -43,8 +43,7 @@ fn every_part_passes_its_test_bench() {
 fn the_package_passes_the_check_publish_runs() {
     let dir = copy_of_hns();
     let mut metadata = veryl_metadata::Metadata::load(dir.path().join("Veryl.toml")).unwrap();
-    let result =
-        veryl::cmd_check::CmdCheck::new(veryl::OptCheck { files: Vec::new() }).exec(&mut metadata);
+    let result = veryl::cmd_check::CmdCheck::new(veryl::OptCheck::default()).exec(&mut metadata);
     assert!(
         result.is_ok(),
         "rtl/hns does not pass `veryl check`, so it cannot be published: {result:?}"

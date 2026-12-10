@@ -1863,7 +1863,7 @@ pub fn sim_link_cargo_toml() -> String {
     out.push_str(&format!("\n[package]\nname    = \"{SIM_LINK_NAME}\"\n"));
     out.push_str("version = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n");
     out.push_str("[lib]\ncrate-type = [\"cdylib\"]\n\n");
-    out.push_str("[dependencies]\nveryl-component = \"=0.1.2\"\n\n");
+    out.push_str("[dependencies]\nveryl-component = \"=0.2.0\"\n\n");
     out.push_str("[workspace]\n");
     out
 }
@@ -4510,7 +4510,8 @@ fn ps7_instance(
         ));
     }
     for name in ["bresp", "bid", "rlast", "rresp", "rid", "rdata"] {
-        out.push_str(&format!("        {into}.{name} = pc_{name}_{bundle};\n"));
+        let value = axi4_value(name, &format!("pc_{name}_{bundle}"));
+        out.push_str(&format!("        {into}.{name} = {value};\n"));
     }
     for name in ["buser", "ruser"] {
         out.push_str(&format!("        {into}.{name} = 0;\n"));
@@ -5490,10 +5491,26 @@ fn host_mem_instance(
             }
         }
         for field in AXI4_MASTER_FIELDS {
-            out.push_str(&format!("        haxi_{bundle}.{field} = 0;\n"));
+            out.push_str(&format!(
+                "        haxi_{bundle}.{field} = {};\n",
+                axi4_value(field, "0")
+            ));
         }
         out.push_str("    }\n\n");
     }
+}
+
+/// `value` as `field` of `$std::axi4_if` takes it. The size, burst and
+/// response fields are enums, and Veryl refuses a plain number or a plain
+/// `logic` there, so those get a cast.
+fn axi4_value(field: &str, value: &str) -> String {
+    let variants = match field {
+        "awsize" | "arsize" => "axsize_variants",
+        "awburst" | "arburst" => "axburst_variants",
+        "bresp" | "rresp" => "resp_variants",
+        _ => return value.to_string(),
+    };
+    format!("{value} as $std::axi4_config::{variants}")
 }
 
 /// What a master drives on `$std::axi4_if`.
@@ -5672,9 +5689,8 @@ fn mig_instance(
         ));
     }
     for name in ["bresp", "bid", "rlast", "rresp", "rid", "rdata"] {
-        out.push_str(&format!(
-            "        uaxi_{bundle}.{name} = mig_{name}_{bundle};\n"
-        ));
+        let value = axi4_value(name, &format!("mig_{name}_{bundle}"));
+        out.push_str(&format!("        uaxi_{bundle}.{name} = {value};\n"));
     }
     // Fields the MIG does not have. They are tied off here so that the drop is
     // explicit.

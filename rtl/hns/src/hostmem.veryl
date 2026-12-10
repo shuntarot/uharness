@@ -580,14 +580,14 @@ pub module hostmem::<PKG: $std::axi4_prototype> #(
             aw_id        = 0;
             s_axi.bvalid = 0;
             s_axi.bid    = 0;
-            s_axi.bresp  = 0;
+            s_axi.bresp  = $std::axi4_config::resp_variants::OKAY;
             ar_busy      = 0;
             ar_line      = 0;
             ar_left      = 0;
             ar_id        = 0;
             s_axi.rvalid = 0;
             s_axi.rid    = 0;
-            s_axi.rresp  = 0;
+            s_axi.rresp  = $std::axi4_config::resp_variants::OKAY;
             s_axi.rlast  = 0;
         } else {
             if s_axi.bvalid && s_axi.bready {
@@ -604,7 +604,7 @@ pub module hostmem::<PKG: $std::axi4_prototype> #(
                     aw_busy      = 0;
                     s_axi.bvalid = 1;
                     s_axi.bid    = aw_id;
-                    s_axi.bresp  = 2'b00;
+                    s_axi.bresp  = $std::axi4_config::resp_variants::OKAY;
                 }
             }
 
@@ -622,7 +622,7 @@ pub module hostmem::<PKG: $std::axi4_prototype> #(
             } else if ar_busy && !s_axi.rvalid {
                 s_axi.rvalid = 1;
                 s_axi.rid    = ar_id;
-                s_axi.rresp  = 2'b00;
+                s_axi.rresp  = $std::axi4_config::resp_variants::OKAY;
                 s_axi.rlast  = ar_left == 0;
             }
             if !ar_busy && s_axi.arvalid {

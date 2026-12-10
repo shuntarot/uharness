@@ -683,8 +683,8 @@ module dut_top (
     always_comb {
         mem.awvalid  = 0;
         mem.awaddr   = 0;
-        mem.awsize   = 3'd2;
-        mem.awburst  = 2'b01;
+        mem.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        mem.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         mem.awcache  = 0;
         mem.awprot   = 0;
         mem.awid     = 0;
@@ -701,8 +701,8 @@ module dut_top (
         mem.bready   = 1;
         mem.arvalid  = 0;
         mem.araddr   = 0;
-        mem.arsize   = 3'd2;
-        mem.arburst  = 2'b01;
+        mem.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        mem.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         mem.arcache  = 0;
         mem.arprot   = 0;
         mem.arid     = 0;
@@ -862,7 +862,7 @@ fn dram_and_host_mem_share_the_dma_engine() {
         )
         .replace(
             "    assign o_rc_valid = 0;\n",
-            "    always_comb {\n        mem.awvalid  = 0;\n        mem.awaddr   = 0;\n        mem.awsize   = 3'd2;\n        mem.awburst  = 2'b01;\n        mem.awcache  = 0;\n        mem.awprot   = 0;\n        mem.awid     = 0;\n        mem.awlen    = 0;\n        mem.awlock   = 0;\n        mem.awqos    = 0;\n        mem.awregion = 0;\n        mem.awuser   = 0;\n        mem.wvalid   = 0;\n        mem.wlast    = 0;\n        mem.wdata    = 0;\n        mem.wstrb    = 0;\n        mem.wuser    = 0;\n        mem.bready   = 1;\n        mem.arvalid  = 0;\n        mem.araddr   = 0;\n        mem.arsize   = 3'd2;\n        mem.arburst  = 2'b01;\n        mem.arcache  = 0;\n        mem.arprot   = 0;\n        mem.arid     = 0;\n        mem.arlen    = 0;\n        mem.arlock   = 0;\n        mem.arqos    = 0;\n        mem.arregion = 0;\n        mem.aruser   = 0;\n        mem.rready   = 1;\n    }\n    assign o_rc_valid = 0;\n",
+            "    always_comb {\n        mem.awvalid  = 0;\n        mem.awaddr   = 0;\n        mem.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;\n        mem.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;\n        mem.awcache  = 0;\n        mem.awprot   = 0;\n        mem.awid     = 0;\n        mem.awlen    = 0;\n        mem.awlock   = 0;\n        mem.awqos    = 0;\n        mem.awregion = 0;\n        mem.awuser   = 0;\n        mem.wvalid   = 0;\n        mem.wlast    = 0;\n        mem.wdata    = 0;\n        mem.wstrb    = 0;\n        mem.wuser    = 0;\n        mem.bready   = 1;\n        mem.arvalid  = 0;\n        mem.araddr   = 0;\n        mem.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;\n        mem.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;\n        mem.arcache  = 0;\n        mem.arprot   = 0;\n        mem.arid     = 0;\n        mem.arlen    = 0;\n        mem.arlock   = 0;\n        mem.arqos    = 0;\n        mem.arregion = 0;\n        mem.aruser   = 0;\n        mem.rready   = 1;\n    }\n    assign o_rc_valid = 0;\n",
         );
     fs::write(dir.path().join("src/fixture.veryl"), source).unwrap();
     fs::write(
@@ -1816,7 +1816,7 @@ fn axi_slave_fixture(harness_toml: &str, addr: u32, modport: &str) -> tempfile::
     fs::write(dir.path().join("Harness.toml"), harness_toml).unwrap();
     fs::create_dir(dir.path().join("src")).unwrap();
     let body = if modport == "slave" {
-        "    always_comb {\n        csr.awready = 0;\n        csr.wready = 0;\n        csr.bvalid = 0;\n        csr.bresp = 0;\n        csr.bid = 0;\n        csr.buser = 0;\n        csr.arready = 0;\n        csr.rvalid = 0;\n        csr.rdata = 0;\n        csr.rresp = 0;\n        csr.rid = 0;\n        csr.rlast = 0;\n        csr.ruser = 0;\n    }\n"
+        "    always_comb {\n        csr.awready = 0;\n        csr.wready = 0;\n        csr.bvalid = 0;\n        csr.bresp = $std::axi4_config::resp_variants::OKAY;\n        csr.bid = 0;\n        csr.buser = 0;\n        csr.arready = 0;\n        csr.rvalid = 0;\n        csr.rdata = 0;\n        csr.rresp = $std::axi4_config::resp_variants::OKAY;\n        csr.rid = 0;\n        csr.rlast = 0;\n        csr.ruser = 0;\n    }\n"
     } else {
         ""
     };
@@ -3483,8 +3483,8 @@ module dut_top (
     always_comb {
         mem.awvalid = 0;
         mem.awaddr = 0;
-        mem.awsize = 0;
-        mem.awburst = 0;
+        mem.awsize = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_1;
+        mem.awburst = $std::axi4_config::axburst_variants::FIXED_BURST;
         mem.awcache = 0;
         mem.awprot = 0;
         mem.awid = 0;
@@ -3501,8 +3501,8 @@ module dut_top (
         mem.bready = 0;
         mem.arvalid = 0;
         mem.araddr = 0;
-        mem.arsize = 0;
-        mem.arburst = 0;
+        mem.arsize = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_1;
+        mem.arburst = $std::axi4_config::axburst_variants::FIXED_BURST;
         mem.arcache = 0;
         mem.arprot = 0;
         mem.arid = 0;
@@ -3586,8 +3586,8 @@ module dut_top (
     always_comb {
         mem.awvalid = 0;
         mem.awaddr = 0;
-        mem.awsize = 0;
-        mem.awburst = 0;
+        mem.awsize = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_1;
+        mem.awburst = $std::axi4_config::axburst_variants::FIXED_BURST;
         mem.awcache = 0;
         mem.awprot = 0;
         mem.awid = 0;
@@ -3604,8 +3604,8 @@ module dut_top (
         mem.bready = 0;
         mem.arvalid = 0;
         mem.araddr = 0;
-        mem.arsize = 0;
-        mem.arburst = 0;
+        mem.arsize = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_1;
+        mem.arburst = $std::axi4_config::axburst_variants::FIXED_BURST;
         mem.arcache = 0;
         mem.arprot = 0;
         mem.arid = 0;

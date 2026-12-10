@@ -2204,13 +2204,13 @@ module dut_top (
         csr.awready = !w_open && !b_out;
         csr.wready  = w_open;
         csr.bvalid  = b_out;
-        csr.bresp   = 2'b00;
+        csr.bresp   = $std::axi4_config::resp_variants::OKAY;
         csr.bid     = bid;
         csr.buser   = 0;
         csr.arready = r_wait == 0 && !r_out;
         csr.rvalid  = r_out;
         csr.rdata   = r_data;
-        csr.rresp   = 2'b00;
+        csr.rresp   = $std::axi4_config::resp_variants::OKAY;
         csr.rid     = rid;
         csr.rlast   = 1;
         csr.ruser   = 0;
@@ -3400,8 +3400,8 @@ module dut_top (
     }
 
     assign axi.awaddr   = 32'h0000_000c;
-    assign axi.awsize   = 3'd2;
-    assign axi.awburst  = 2'b01;
+    assign axi.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+    assign axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
     assign axi.awcache  = 0;
     assign axi.awprot   = 0;
     assign axi.awid     = 0;
@@ -3416,8 +3416,8 @@ module dut_top (
     assign axi.wuser    = 0;
     assign axi.bready   = 1;
     assign axi.araddr   = 32'h0000_0004;
-    assign axi.arsize   = 3'd2;
-    assign axi.arburst  = 2'b01;
+    assign axi.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+    assign axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
     assign axi.arcache  = 0;
     assign axi.arprot   = 0;
     assign axi.arid     = 0;
@@ -3689,8 +3689,8 @@ module dut_top (
     }
 
     assign axi.awaddr   = i_addr;
-    assign axi.awsize   = 3'd2;
-    assign axi.awburst  = 2'b01;
+    assign axi.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+    assign axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
     assign axi.awcache  = 0;
     assign axi.awprot   = 0;
     assign axi.awid     = 0;
@@ -3705,8 +3705,8 @@ module dut_top (
     assign axi.wuser    = 0;
     assign axi.bready   = 1;
     assign axi.araddr   = i_addr;
-    assign axi.arsize   = 3'd2;
-    assign axi.arburst  = 2'b01;
+    assign axi.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+    assign axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
     assign axi.arcache  = 0;
     assign axi.arprot   = 0;
     assign axi.arid     = 0;
@@ -3820,8 +3820,8 @@ module dut_top (
         axi.awvalid  = 0;
         axi.awaddr   = 0;
         axi.awlen    = 0;
-        axi.awsize   = 3'd2;
-        axi.awburst  = 2'b01;
+        axi.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.awcache  = 0;
         axi.awprot   = 0;
         axi.awid     = 0;
@@ -3839,8 +3839,8 @@ module dut_top (
         axi.arvalid  = busy & ~sent;
         axi.araddr   = {28'b0, at, 2'b00};
         axi.arlen    = 0;
-        axi.arsize   = 3'd2;
-        axi.arburst  = 2'b01;
+        axi.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+        axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.arcache  = 0;
         axi.arprot   = 0;
         axi.arid     = 0;
@@ -4096,8 +4096,8 @@ module dut_top (
     }
 
     assign axi.awaddr   = 32'h0000_0010;
-    assign axi.awsize   = 3'd2;
-    assign axi.awburst  = 2'b01;
+    assign axi.awsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+    assign axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
     assign axi.awcache  = 0;
     assign axi.awprot   = 0;
     assign axi.awid     = 0;
@@ -4112,8 +4112,8 @@ module dut_top (
     assign axi.wuser    = 0;
     assign axi.bready   = 1;
     assign axi.araddr   = 0;
-    assign axi.arsize   = 3'd2;
-    assign axi.arburst  = 2'b01;
+    assign axi.arsize   = $std::axi4_config::axsize_variants::BYTES_PER_TRANSFER_4;
+    assign axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
     assign axi.arcache  = 0;
     assign axi.arprot   = 0;
     assign axi.arid     = 0;

@@ -261,8 +261,8 @@ pub module xfer2axi::<PKG: $std::axi4_prototype> #(
         axi.awvalid  = w_active && aw_left != 0;
         axi.awaddr   = aw_next << SHIFT;
         axi.awlen    = aw_burst - 1;
-        axi.awsize   = SHIFT;
-        axi.awburst  = 2'b01;
+        axi.awsize   = SHIFT as $std::axi4_config::axsize_variants;
+        axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.awcache  = 0;
         axi.awprot   = 0;
         axi.awid     = 0;
@@ -282,8 +282,8 @@ pub module xfer2axi::<PKG: $std::axi4_prototype> #(
         axi.arvalid  = r_active && ar_left != 0;
         axi.araddr   = ar_next << SHIFT;
         axi.arlen    = ar_burst - 1;
-        axi.arsize   = SHIFT;
-        axi.arburst  = 2'b01;
+        axi.arsize   = SHIFT as $std::axi4_config::axsize_variants;
+        axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         axi.arcache  = 0;
         axi.arprot   = 0;
         axi.arid     = 0;

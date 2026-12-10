@@ -99,7 +99,7 @@ pub module axi_dw::<MPKG: $std::axi4_prototype, SPKG: $std::axi4_prototype> (
 
         s_axi.rvalid = r_busy && r_have;
         s_axi.rdata  = r_hold[w_slice(r_lane)+:MW];
-        s_axi.rresp  = r_resp;
+        s_axi.rresp  = r_resp as $std::axi4_config::resp_variants;
         s_axi.rlast  = r_left == 1;
         s_axi.rid    = r_id;
         s_axi.ruser  = 0;
@@ -108,8 +108,8 @@ pub module axi_dw::<MPKG: $std::axi4_prototype, SPKG: $std::axi4_prototype> (
         m_axi.awvalid  = w_busy & ~aw_done;
         m_axi.awaddr   = aw_addr;
         m_axi.awlen    = aw_len;
-        m_axi.awsize   = SSHIFT;
-        m_axi.awburst  = 2'b01;
+        m_axi.awsize   = SSHIFT as $std::axi4_config::axsize_variants;
+        m_axi.awburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         m_axi.awcache  = 0;
         m_axi.awprot   = 0;
         m_axi.awid     = 0;
@@ -131,8 +131,8 @@ pub module axi_dw::<MPKG: $std::axi4_prototype, SPKG: $std::axi4_prototype> (
         m_axi.arvalid  = r_busy & ~ar_done;
         m_axi.araddr   = ar_addr;
         m_axi.arlen    = ar_len;
-        m_axi.arsize   = SSHIFT;
-        m_axi.arburst  = 2'b01;
+        m_axi.arsize   = SSHIFT as $std::axi4_config::axsize_variants;
+        m_axi.arburst  = $std::axi4_config::axburst_variants::INCREMENTING_BURST;
         m_axi.arcache  = 0;
         m_axi.arprot   = 0;
         m_axi.arid     = 0;

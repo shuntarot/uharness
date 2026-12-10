@@ -690,7 +690,22 @@ enum CountCmd {
     /// Stop counting. The counts and the marks stay.
     Stop { bundle: Option<String> },
     /// Print the counts and the marks.
-    Status { bundle: Option<String> },
+    Status {
+        bundle: Option<String>,
+        /// Also add them as one record to a file: `.csv` or `.jsonl`.
+        ///
+        /// A CSV file gets its header when it is new or empty, and a record
+        /// whose columns differ from that header is refused. A `.jsonl` file
+        /// takes one JSON object per line. A mark not set, or not reached,
+        /// leaves its fields empty (`null`).
+        #[arg(long, value_name = "FILE")]
+        append: Option<PathBuf>,
+        /// A field of your own for the record, such as `bench=gcc`.
+        ///
+        /// Repeat it for more. Tags come first, in the order given.
+        #[arg(long, value_name = "NAME=VALUE", requires = "append")]
+        tag: Vec<String>,
+    },
 }
 
 /// The harts a `count` halts.
@@ -833,6 +848,21 @@ enum CpuCmd {
     Console {
         /// The ELF the program was built from. Only its symbols are used.
         elf: PathBuf,
+        #[command(flatten)]
+        attach: AttachArgs,
+    },
+
+    /// Wait until the hart halts or the running program exits.
+    ///
+    /// For a script that resumes a hart (`cpu restore --resume`) and waits
+    /// for the end. The exit status is 0 on a halt, the program's own on an
+    /// exit (`tohost` or the up channel `hio-exit`), and 124 when `--timeout`
+    /// runs out. The program's RTT output is printed; keys are not read.
+    /// Without the ELF only a halt is waited for. A hart halted already
+    /// counts as halted.
+    Wait {
+        /// The ELF the program was built from, to find `tohost` and RTT.
+        elf: Option<PathBuf>,
         #[command(flatten)]
         attach: AttachArgs,
     },
@@ -1341,8 +1371,9 @@ fn parse_step(line: &str) -> Result<Step, String> {
         Cmd::Run { .. } => Err("a script cannot run another script".to_string()),
         // They take over the terminal and end the process with the
         // program's status.
-        Cmd::Cpu(CpuCmd::Boot { .. } | CpuCmd::Console { .. }) => Err(
-            "`cpu boot` and `cpu console` take over the terminal; run them on their own."
+        Cmd::Cpu(CpuCmd::Boot { .. } | CpuCmd::Console { .. } | CpuCmd::Wait { .. }) => Err(
+            "`cpu boot`, `cpu console` and `cpu wait` end the process with the program's status; \
+             run them on their own."
                 .to_string(),
         ),
         Cmd::Probe
@@ -1382,7 +1413,7 @@ fn run_step(
         Cmd::Program { .. }
         | Cmd::Erase
         | Cmd::Run { .. }
-        | Cmd::Cpu(CpuCmd::Boot { .. } | CpuCmd::Console { .. })
+        | Cmd::Cpu(CpuCmd::Boot { .. } | CpuCmd::Console { .. } | CpuCmd::Wait { .. })
         | Cmd::Probe
         | Cmd::Sysmon
         | Cmd::Dna
@@ -2993,6 +3024,13 @@ fn run_cli(mut cli: Cli) -> Result<(), String> {
             ref attach,
         }) => {
             let code = boot(&cli, &mut bus, &map, elf, attach, Start::Attach)?;
+            exit_with(code)
+        }
+        Cmd::Cpu(CpuCmd::Wait {
+            ref elf,
+            ref attach,
+        }) => {
+            let code = cpu_wait(&cli, &mut bus, &map, elf.as_ref(), attach)?;
             exit_with(code)
         }
         Cmd::Cpu(ref cmd @ (CpuCmd::Save { .. } | CpuCmd::Restore { .. })) => {
@@ -8522,6 +8560,7 @@ fn boot(
         ptr,
         attach,
         semihosting,
+        wait: false,
     };
     if halt || catch || (semihosting && load) {
         let mut dm = debug_module(mem.bus, map)?;
@@ -8561,6 +8600,51 @@ fn boot(
     console(cli, &mut mem, &program, Some(link), None)
 }
 
+/// `cpu wait`: watches a running program as the console does, without the
+/// keyboard, until it halts, exits or runs out of time.
+fn cpu_wait(
+    cli: &Cli,
+    bus: &mut Bus,
+    map: &RegisterMap,
+    path: Option<&PathBuf>,
+    attach: &AttachArgs,
+) -> Result<i32, String> {
+    let elf = match path {
+        Some(path) => {
+            let raw = std::fs::read(path).map_err(|e| read_error(path, e))?;
+            hns_host::elf::Elf::parse(&raw)?
+        }
+        None if attach.rtt.is_some() => {
+            return Err("`--rtt` needs the ELF, which says how wide its pointers are.".to_string());
+        }
+        None => hns_host::elf::Elf::default(),
+    };
+    let rtt_at = rtt_place(&elf, attach);
+    let tohost = elf.symbol("tohost").map(|s| s.value);
+    if dmi_base(map, None).is_err() && rtt_at.is_none() && tohost.is_none() {
+        return Err(match path {
+            None => "nothing to wait for: this design has no Debug Module to see a halt. \
+                     Give the program's ELF, so its exit can be seen."
+                .to_string(),
+            Some(_) => "nothing to wait for: the design has no Debug Module, and the ELF has \
+                        no `_SEGGER_RTT` and no `tohost`."
+                .to_string(),
+        });
+    }
+    let program = Program {
+        elf: &elf,
+        rtt_at,
+        tohost,
+        ptr: if elf.wide { 8 } else { 4 },
+        attach,
+        semihosting: false,
+        wait: true,
+    };
+    let spans = spans(map)?;
+    let mut mem = WindowMem { bus, map, spans };
+    console(cli, &mut mem, &program, None, None)
+}
+
 /// The Debug Module for `boot --halt`, which must be up while the DUT is
 /// held in reset.
 fn debug_module<'a>(
@@ -8588,6 +8672,8 @@ struct Program<'a> {
     attach: &'a AttachArgs,
     /// The program may call the host (semihosting).
     semihosting: bool,
+    /// `cpu wait`: no keys, no prompt, and a halt ends it.
+    wait: bool,
 }
 
 /// The RTT control block the console reads and types into.
@@ -8765,7 +8851,11 @@ fn console(
     use std::io::Write;
 
     let elf = program.elf;
-    let raw = RawTerminal::enter();
+    let raw = if program.wait {
+        RawTerminal::detached()
+    } else {
+        RawTerminal::enter()
+    };
     let mut out = std::io::stdout();
     let mut ctrl_a = false;
     let mut idle = 0u32;
@@ -8777,6 +8867,7 @@ fn console(
     let mut watch = HaltWatch::new(mem.bus, mem.map, program.semihosting);
     let started = std::time::Instant::now();
     match (&link, &halted) {
+        (Some(_), _) if program.wait => {}
         (Some(link), _) => to_terminal(&raw, &mut out, link.hello().as_bytes())?,
         (None, Some(stop)) => {
             let text = format!("{stop}\n{}", prompt.text());
@@ -8790,8 +8881,10 @@ fn console(
         if let Some(limit) = program.attach.timeout
             && started.elapsed() >= limit
         {
+            // A raw terminal may have the cursor mid-line.
+            let gap = if raw.active() { "\n" } else { "" };
             drop(raw);
-            eprintln!("\n{}", timed_out(limit));
+            eprintln!("{gap}{}", timed_out(limit));
             return Ok(TIMED_OUT);
         }
 
@@ -8919,6 +9012,15 @@ fn console(
                 }
             }
         }
+        // `cpu wait`: any halt is the end, also one from before it started.
+        if program.wait && look.is_some() {
+            if let Some(link) = &link {
+                show_rest(mem, link, &raw, &mut out)?;
+            }
+            let stop = stop_line(mem.bus, mem.map, Some(elf)).unwrap_or_else(|e| e);
+            println!("{stop}");
+            return Ok(0);
+        }
         if look == Some(true) {
             raw.pause();
             let stop = stop_line(mem.bus, mem.map, Some(elf)).unwrap_or_else(|e| e);
@@ -8951,7 +9053,9 @@ fn console(
             && let Some(rtt) = try_rtt(mem, addr, program.ptr, size, program.attach)?
         {
             let opened = Link::open(mem, rtt)?;
-            held.extend_from_slice(opened.hello().as_bytes());
+            if !program.wait {
+                held.extend_from_slice(opened.hello().as_bytes());
+            }
             link = Some(opened);
         }
 
@@ -9323,7 +9427,7 @@ fn prompt_action(level: Level, in_console: bool, line: &str) -> Result<PromptAct
         }
         Level::Cpu => match CpuLine::try_parse_from(&words) {
             Ok(parsed) => match parsed.cmd {
-                CpuCmd::Boot { .. } | CpuCmd::Console { .. } => busy(first),
+                CpuCmd::Boot { .. } | CpuCmd::Console { .. } | CpuCmd::Wait { .. } => busy(first),
                 cmd => Ok(PromptAction::Cpu(cmd)),
             },
             Err(e) if shown(&e) => Ok(PromptAction::Say(format!(
@@ -10617,9 +10721,10 @@ fn cpu_debug(
     let args = match cmd {
         CpuCmd::Boot { .. }
         | CpuCmd::Console { .. }
+        | CpuCmd::Wait { .. }
         | CpuCmd::Save { .. }
         | CpuCmd::Restore { .. } => {
-            unreachable!("boot, console, save and restore are run elsewhere")
+            unreachable!("boot, console, wait, save and restore are run elsewhere")
         }
         CpuCmd::Info { hart }
         | CpuCmd::Dmi { hart, .. }
@@ -10917,6 +11022,7 @@ fn cpu_debug(
         }
         CpuCmd::Boot { .. }
         | CpuCmd::Console { .. }
+        | CpuCmd::Wait { .. }
         | CpuCmd::Save { .. }
         | CpuCmd::Restore { .. }
         | CpuCmd::Dmi { .. }
@@ -10942,15 +11048,27 @@ fn word(value: u64, xlen: u32) -> String {
 struct RawTerminal {
     saved: Option<libc::termios>,
     raw: Option<libc::termios>,
+    /// Reads stdin. Off for `cpu wait`, so a shell loop's stdin is left alone.
+    reads: bool,
 }
 
 impl RawTerminal {
+    /// Leaves the terminal and stdin alone.
+    fn detached() -> RawTerminal {
+        RawTerminal {
+            saved: None,
+            raw: None,
+            reads: false,
+        }
+    }
+
     fn enter() -> RawTerminal {
         // SAFETY: plain calls on fd 0 with a zeroed termios they fill in.
         unsafe {
             let none = RawTerminal {
                 saved: None,
                 raw: None,
+                reads: true,
             };
             if libc::isatty(0) == 0 {
                 return none;
@@ -10967,6 +11085,7 @@ impl RawTerminal {
             RawTerminal {
                 saved: Some(saved),
                 raw: Some(raw),
+                reads: true,
             }
         }
     }
@@ -10998,6 +11117,9 @@ impl RawTerminal {
     /// The bytes waiting on stdin, without blocking.
     fn keys(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        if !self.reads {
+            return out;
+        }
         loop {
             let mut fds = libc::pollfd {
                 fd: 0,
@@ -11133,8 +11255,9 @@ fn ended(mut bytes: Vec<u8>) -> Vec<u8> {
 /// `hio trace`: starts, stops, and reads the ring of a `trace` bundle.
 /// `hio count`.
 fn count(bus: &mut Bus, map: &RegisterMap, cmd: &CountCmd) -> Result<(), String> {
-    let (CountCmd::Start { bundle, .. } | CountCmd::Stop { bundle } | CountCmd::Status { bundle }) =
-        cmd;
+    let (CountCmd::Start { bundle, .. }
+    | CountCmd::Stop { bundle }
+    | CountCmd::Status { bundle, .. }) = cmd;
     // Only a `count` has a `cycles` register.
     let names: Vec<&str> = map
         .registers
@@ -11263,7 +11386,10 @@ fn count(bus: &mut Bus, map: &RegisterMap, cmd: &CountCmd) -> Result<(), String>
             println!("{name}: stopped; the counts and the marks stay");
             Ok(())
         }
-        CountCmd::Status { .. } => {
+        CountCmd::Status { append, tag, .. } => {
+            // A bad tag or file name is found before anything is read.
+            let tags = tags_of(tag)?;
+            let format = append.as_deref().map(record_format).transpose()?;
             let mut b = Batch::new();
             let running = b.read(run);
             let hits = [b.read(reg("start_hit")?), b.read(reg("end_hit")?)];
@@ -11299,15 +11425,200 @@ fn count(bus: &mut Bus, map: &RegisterMap, cmd: &CountCmd) -> Result<(), String>
                     (v, _) => println!("{label:<9} {v}: not reached"),
                 }
             }
-            if hits == [1, 1] {
+            let between = (hits == [1, 1]).then(|| {
                 let (_, _, _, c0, n0) = marks[0];
                 let (_, _, _, c1, n1) = marks[1];
-                let (dc, dn) = (c1.wrapping_sub(c0), n1.wrapping_sub(n0));
+                (c1.wrapping_sub(c0), n1.wrapping_sub(n0))
+            });
+            if let Some((dc, dn)) = between {
                 println!("between   {dc} cycles, {dn} counted{}", per_cycle(dn, dc));
+            }
+            if let (Some(path), Some(format)) = (append, format) {
+                let time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let mut fields: Vec<(String, Field)> =
+                    tags.into_iter().map(|(k, v)| (k, Field::Text(v))).collect();
+                let num = |v: u64| Field::Num(v);
+                let opt = |v: Option<u64>| v.map_or(Field::Empty, Field::Num);
+                fields.push(("time".into(), num(time)));
+                fields.push(("bundle".into(), Field::Text(name.to_string())));
+                fields.push(("count".into(), num(total)));
+                fields.push(("cycles".into(), num(cycles)));
+                for (label, value, hit, cycle, at) in marks {
+                    let reached = (value != 0 && hit == 1).then_some(());
+                    fields.push((label.into(), opt((value != 0).then_some(value))));
+                    fields.push((format!("{label}_cycle"), opt(reached.map(|()| cycle))));
+                    fields.push((format!("{label}_count"), opt(reached.map(|()| at))));
+                }
+                fields.push(("cycles_between".into(), opt(between.map(|b| b.0))));
+                fields.push(("count_between".into(), opt(between.map(|b| b.1))));
+                append_record(path, format, &fields)?;
             }
             Ok(())
         }
     }
+}
+
+/// The columns `count status --append` writes after the tags.
+const COUNT_COLUMNS: [&str; 12] = [
+    "time",
+    "bundle",
+    "count",
+    "cycles",
+    "start",
+    "start_cycle",
+    "start_count",
+    "end",
+    "end_cycle",
+    "end_count",
+    "cycles_between",
+    "count_between",
+];
+
+/// `--tag name=value`, checked: a name a CSV header and a JSON key can both
+/// carry, used once, and not one of the columns.
+fn tags_of(tags: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for tag in tags {
+        let Some((name, value)) = tag.split_once('=') else {
+            return Err(format!("`--tag {tag}` has no `=`: write it as NAME=VALUE."));
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!(
+                "`--tag {tag}`: a name is letters, digits, `_` and `-`."
+            ));
+        }
+        if COUNT_COLUMNS.contains(&name) {
+            return Err(format!(
+                "`--tag {tag}`: `{name}` is a column already. Columns: {}.",
+                COUNT_COLUMNS.join(", ")
+            ));
+        }
+        if out.iter().any(|(n, _)| n == name) {
+            return Err(format!("`--tag {name}=…` is given twice."));
+        }
+        out.push((name.to_string(), value.to_string()));
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordFormat {
+    Csv,
+    JsonLines,
+}
+
+fn record_format(path: &std::path::Path) -> Result<RecordFormat, String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("csv") => Ok(RecordFormat::Csv),
+        Some("jsonl") => Ok(RecordFormat::JsonLines),
+        _ => Err(format!(
+            "`--append {}`: give a `.csv` or a `.jsonl` file. A `.jsonl` file holds one JSON \
+             object per line, so a later run can add to it.",
+            path.display()
+        )),
+    }
+}
+
+/// One field of a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Field {
+    Num(u64),
+    Text(String),
+    /// Empty in CSV, `null` in JSON.
+    Empty,
+}
+
+fn csv_cell(text: &str) -> String {
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// The line `append_record` adds, and for CSV the header it needs.
+fn record_lines(format: RecordFormat, fields: &[(String, Field)]) -> (Option<String>, String) {
+    match format {
+        RecordFormat::Csv => {
+            let header = fields
+                .iter()
+                .map(|(k, _)| csv_cell(k))
+                .collect::<Vec<_>>()
+                .join(",");
+            let row = fields
+                .iter()
+                .map(|(_, v)| match v {
+                    Field::Num(n) => n.to_string(),
+                    Field::Text(t) => csv_cell(t),
+                    Field::Empty => String::new(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            (Some(header), row)
+        }
+        RecordFormat::JsonLines => {
+            let body = fields
+                .iter()
+                .map(|(k, v)| {
+                    let value = match v {
+                        Field::Num(n) => n.to_string(),
+                        Field::Text(t) => serde_json::Value::from(t.as_str()).to_string(),
+                        Field::Empty => "null".to_string(),
+                    };
+                    format!("{}:{value}", serde_json::Value::from(k.as_str()))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            (None, format!("{{{body}}}"))
+        }
+    }
+}
+
+/// Adds one record to `path`. A CSV file that has a header already must
+/// have the same one: rows under another header would be read wrong.
+fn append_record(
+    path: &std::path::Path,
+    format: RecordFormat,
+    fields: &[(String, Field)],
+) -> Result<(), String> {
+    use std::io::Write;
+    let (header, row) = record_lines(format, fields);
+    let mut text = String::new();
+    if let Some(header) = header {
+        let old = match std::fs::read_to_string(path) {
+            Ok(old) => old,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(read_error(path, e)),
+        };
+        match old.lines().next() {
+            None => text.push_str(&format!("{header}\n")),
+            Some(first) if first == header => {}
+            Some(first) => {
+                return Err(format!(
+                    "{} has other columns, so the record is not added.\n  \
+                     in the file: {first}\n  this record: {header}\n\
+                     Give the same tags in the same order, or start another file.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    text.push_str(&row);
+    text.push('\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("cannot add to {}: {e}", path.display()))?;
+    println!("added a record to {}", path.display());
+    Ok(())
 }
 
 /// `dmcontrol` that asks one hart to halt: `haltreq`, `hartsel` and
@@ -12138,7 +12449,11 @@ mod tests {
         let Err(err) = parse_step("cpu boot a.elf") else {
             panic!("boot was taken in a procedure file");
         };
-        assert!(err.contains("take over the terminal"), "{err}");
+        assert!(err.contains("run them on their own"), "{err}");
+        let Err(err) = parse_step("cpu wait --timeout 5") else {
+            panic!("wait was taken in a procedure file");
+        };
+        assert!(err.contains("run them on their own"), "{err}");
     }
 
     /// The DMA engine is used only on the memory it is wired to.
@@ -13179,5 +13494,81 @@ mod tests {
                 assert!(text.contains(name), "{shell} script lacks `{name}`");
             }
         }
+    }
+
+    #[test]
+    fn a_tag_is_a_name_and_a_value() {
+        let ok = tags_of(&["bench=gcc".into(), "interval=3".into(), "note=a,b=c".into()]).unwrap();
+        assert_eq!(
+            ok,
+            [
+                ("bench".to_string(), "gcc".to_string()),
+                ("interval".to_string(), "3".to_string()),
+                ("note".to_string(), "a,b=c".to_string()),
+            ]
+        );
+        for (bad, says) in [
+            ("bench", "no `=`"),
+            ("=gcc", "letters, digits"),
+            ("a b=1", "letters, digits"),
+            ("cycles=1", "a column already"),
+        ] {
+            let e = tags_of(&[bad.into()]).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        let e = tags_of(&["a=1".into(), "a=2".into()]).unwrap_err();
+        assert!(e.contains("twice"), "{e}");
+    }
+
+    #[test]
+    fn a_record_goes_to_csv_or_json_lines_only() {
+        let at = |p: &str| record_format(std::path::Path::new(p));
+        assert_eq!(at("r.csv"), Ok(RecordFormat::Csv));
+        assert_eq!(at("r.jsonl"), Ok(RecordFormat::JsonLines));
+        assert!(at("r.json").unwrap_err().contains(".jsonl"));
+        assert!(at("r").is_err());
+    }
+
+    /// A CSV file gets its header once, and refuses rows under another one.
+    #[test]
+    fn records_are_added_under_one_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.csv");
+        let rec = |bench: &str, between: Option<u64>| {
+            vec![
+                ("bench".to_string(), Field::Text(bench.to_string())),
+                ("cycles".to_string(), Field::Num(100)),
+                (
+                    "count_between".to_string(),
+                    between.map_or(Field::Empty, Field::Num),
+                ),
+            ]
+        };
+        append_record(&path, RecordFormat::Csv, &rec("gcc", Some(7))).unwrap();
+        append_record(&path, RecordFormat::Csv, &rec("a \"b\", c", None)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "bench,cycles,count_between\ngcc,100,7\n\"a \"\"b\"\", c\",100,\n"
+        );
+        let other = vec![("cycles".to_string(), Field::Num(1))];
+        let e = append_record(&path, RecordFormat::Csv, &other).unwrap_err();
+        assert!(e.contains("other columns"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+
+        let path = dir.path().join("r.jsonl");
+        append_record(&path, RecordFormat::JsonLines, &rec("gcc", Some(7))).unwrap();
+        append_record(&path, RecordFormat::JsonLines, &rec("mcf", None)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["bench"], "gcc");
+        assert_eq!(lines[0]["count_between"], 7);
+        assert!(lines[1]["count_between"].is_null());
+        assert!(
+            text.starts_with("{\"bench\":\"gcc\",\"cycles\":100,"),
+            "{text}"
+        );
     }
 }
