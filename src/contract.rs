@@ -228,6 +228,65 @@ Without `{missing}` the terminator cannot tell {why}."
         backing: String,
     },
 
+    #[error("[bundle.{bundle}] gives `{port}` the role `{role}`, but its backing is `{backing}`")]
+    #[diagnostic(
+        code(harness::contract::xgmii_role_on_other),
+        help(
+            "The XGMII roles are for a `gt` bundle with `pcs`. Remove the role from `ports`, or make the bundle:\n\n    backing = \"gt\"\n    lane    = \"<cage>.<lane>\"\n    pcs     = \"10gbase-r\""
+        )
+    )]
+    XgmiiRoleOnOther {
+        bundle: String,
+        port: String,
+        role: &'static str,
+        backing: String,
+    },
+
+    #[error("[bundle.{bundle}] is XGMII but has no `{missing}`")]
+    #[diagnostic(
+        code(harness::contract::xgmii_incomplete),
+        help(
+            "A `gt` bundle with `pcs` connects six DUT ports: `txd` (output, 64 bits), `txc` (output, 8), `tx_ready` (input, 1), `rxd` (input, 64), `rxc` (input, 8) and `rx_valid` (input, 1). Name the port `<bundle>_{missing}`, or map it:\n\n    ports = {{ {missing} = \"<port>\", ... }}"
+        )
+    )]
+    XgmiiIncomplete {
+        bundle: String,
+        missing: &'static str,
+    },
+
+    #[error("[bundle.{bundle}] is XGMII, and `{port}` is none of its roles")]
+    #[diagnostic(
+        code(harness::contract::not_xgmii),
+        help(
+            "A `gt` bundle with `pcs` takes only `txd`, `txc`, `tx_ready`, `rxd`, `rxc` and `rx_valid`. Give `{port}` one of these roles in `ports`, or move it to another bundle."
+        )
+    )]
+    NotXgmii { bundle: String, port: String },
+
+    #[error("[bundle.{bundle}] inverts `{port}`, an XGMII port")]
+    #[diagnostic(
+        code(harness::contract::xgmii_inverted),
+        help(
+            "`tx_ready` and `rx_valid` are active high, and the harness drives them as they are. Remove the `!`."
+        )
+    )]
+    XgmiiInverted { bundle: String, port: String },
+
+    #[error("[bundle.{bundle}] `{port}` is `{have}`, but `{role}` needs `{want}`")]
+    #[diagnostic(
+        code(harness::contract::xgmii_shape),
+        help(
+            "The PCS carries 64-bit XGMII: 8 lanes of data with one control bit each. Declare `{port}` as `{want}`."
+        )
+    )]
+    XgmiiShape {
+        bundle: String,
+        port: String,
+        role: &'static str,
+        want: String,
+        have: String,
+    },
+
     #[error("[bundle.{bundle}] is an APB slave but has no `{missing}`")]
     #[diagnostic(
         code(harness::contract::apb_incomplete),
@@ -354,7 +413,9 @@ fn resolve_one(
     // names only for `dmi` and `slave`.
     let memory = backing.is_memory();
     let apb_names = matches!(backing, Backing::Dmi | Backing::Slave);
-    let mut roles = assign_roles(dut, binding, spec, prefixes, memory, apb_names);
+    // Only a `gt` bundle has ports when it has a PCS.
+    let xgmii = backing == Backing::Gt;
+    let mut roles = assign_roles(dut, binding, spec, prefixes, memory, apb_names, xgmii);
     // AXI4 comes from the type, not from a name or `ports`: a modport of
     // `std::axi4_if` is the role. Without this, it would become payload.
     for assignment in &mut roles {
@@ -412,6 +473,26 @@ fn resolve_one(
     let addressable = matches!(backing, Backing::Bram | Backing::Dram | Backing::HostMem);
     if !addressable && let Some(found) = roles.iter().find(|r| r.role.is_host_mem()) {
         return Err(ContractError::HostMemRoleOnOther {
+            bundle: binding.bundle.clone(),
+            port: found.port.clone(),
+            role: found.role.as_str(),
+            backing: backing.to_string(),
+        });
+    }
+
+    // XGMII: the layer decides the contract, and every role must be there
+    // with its width and direction. Anything else in the bundle is refused.
+    if xgmii {
+        check_xgmii(dut, &binding.bundle, &roles)?;
+        return Ok(BundleContract {
+            bundle: binding.bundle.clone(),
+            contract: Contract::Xgmii,
+            declared: false,
+            roles,
+        });
+    }
+    if let Some(found) = roles.iter().find(|r| r.role.is_xgmii()) {
+        return Err(ContractError::XgmiiRoleOnOther {
             bundle: binding.bundle.clone(),
             port: found.port.clone(),
             role: found.role.as_str(),
@@ -636,6 +717,87 @@ fn check_apb(bundle: &str, roles: &[RoleAssignment]) -> Result<(), ContractError
     Ok(())
 }
 
+/// The XGMII roles: role, width, whether the DUT drives it.
+pub const XGMII: [(Role, usize, bool); 6] = [
+    (Role::Txd, 64, true),
+    (Role::Txc, 8, true),
+    (Role::TxReady, 1, false),
+    (Role::Rxd, 64, false),
+    (Role::Rxc, 8, false),
+    (Role::RxValid, 1, false),
+];
+
+/// Checks that a `gt` bundle with a PCS is exactly XGMII:
+/// each role once, with its width and direction, and nothing else.
+fn check_xgmii(dut: &Dut, bundle: &str, roles: &[RoleAssignment]) -> Result<(), ContractError> {
+    if let Some(other) = roles.iter().find(|r| !r.role.is_xgmii()) {
+        return Err(ContractError::NotXgmii {
+            bundle: bundle.to_string(),
+            port: other.port.clone(),
+        });
+    }
+    for (role, width, from_dut) in XGMII {
+        let ports: Vec<&RoleAssignment> = roles.iter().filter(|r| r.role == role).collect();
+        let assignment = match ports.as_slice() {
+            [] => {
+                return Err(ContractError::XgmiiIncomplete {
+                    bundle: bundle.to_string(),
+                    missing: role.as_str(),
+                });
+            }
+            [one] => *one,
+            _ => {
+                return Err(ContractError::DuplicateRole {
+                    bundle: bundle.to_string(),
+                    role,
+                    ports: ports
+                        .iter()
+                        .map(|r| r.port.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            }
+        };
+        if assignment.invert {
+            return Err(ContractError::XgmiiInverted {
+                bundle: bundle.to_string(),
+                port: assignment.port.clone(),
+            });
+        }
+        let Some(port) = dut.ports.iter().find(|p| p.name == assignment.port) else {
+            continue;
+        };
+        let direction = if from_dut {
+            PortDirection::Output
+        } else {
+            PortDirection::Input
+        };
+        if port.direction != direction || port.width() != Some(width) {
+            return Err(ContractError::XgmiiShape {
+                bundle: bundle.to_string(),
+                port: port.name.clone(),
+                role: role.as_str(),
+                want: format!(
+                    "{} logic<{width}>",
+                    if from_dut { "output" } else { "input" }
+                ),
+                have: format!(
+                    "{} {}",
+                    if port.direction == PortDirection::Output {
+                        "output"
+                    } else {
+                        "input"
+                    },
+                    port.width()
+                        .map(|w| format!("logic<{w}>"))
+                        .unwrap_or_else(|| "of unknown width".to_string())
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Checks that a transfer-level bundle has all the roles it needs.
 ///
 /// The contract check does not apply: there are two valid/ready pairs
@@ -744,6 +906,7 @@ fn assign_roles(
     prefixes: &DirectionPrefixes,
     memory: bool,
     apb: bool,
+    xgmii: bool,
 ) -> Vec<RoleAssignment> {
     // Explicit roles: port name -> (role, inverted).
     let explicit: BTreeMap<&str, (Role, bool)> = match spec {
@@ -767,17 +930,19 @@ fn assign_roles(
                 };
             }
 
-            let (role, source) = match dut
-                .ports
-                .iter()
-                .find(|port| &port.name == name)
-                .and_then(|port| role_from_name(&port.name, port.direction, prefixes, memory, apb))
-            {
-                Some(role) => (role, RoleSource::Dictionary),
-                // Payload. If a role the contract needs is missing, a later
-                // check fails, so nothing passes silently.
-                None => (Role::Data, RoleSource::Payload),
-            };
+            let (role, source) =
+                match dut
+                    .ports
+                    .iter()
+                    .find(|port| &port.name == name)
+                    .and_then(|port| {
+                        role_from_name(&port.name, port.direction, prefixes, memory, apb, xgmii)
+                    }) {
+                    Some(role) => (role, RoleSource::Dictionary),
+                    // Payload. If a role the contract needs is missing, a later
+                    // check fails, so nothing passes silently.
+                    None => (Role::Data, RoleSource::Payload),
+                };
 
             RoleAssignment {
                 port: name.clone(),
@@ -800,8 +965,24 @@ fn role_from_name(
     prefixes: &DirectionPrefixes,
     memory: bool,
     apb: bool,
+    xgmii: bool,
 ) -> Option<Role> {
     let stripped = prefixes.strip(name, direction);
+    if xgmii {
+        // Only for a `gt` bundle with a PCS, and nothing else is guessed there.
+        // `tx_ready` is two parts, so the whole end of the name is matched.
+        return [
+            ("tx_ready", Role::TxReady),
+            ("rx_valid", Role::RxValid),
+            ("txd", Role::Txd),
+            ("txc", Role::Txc),
+            ("rxd", Role::Rxd),
+            ("rxc", Role::Rxc),
+        ]
+        .into_iter()
+        .find(|(suffix, _)| stripped == *suffix || stripped.ends_with(&format!("_{suffix}")))
+        .map(|(_, role)| role);
+    }
     let last = stripped.rsplit('_').next()?;
     if apb {
         // Only for `dmi` and `slave`. The APB names are distinct, so nothing

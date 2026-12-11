@@ -1,0 +1,138 @@
+/// The receive half of a 10GBASE-R PCS for a GT without a gearbox: 64-bit
+/// words from the GT in, XGMII out.
+///
+/// The XGMII side runs on the GT's receive clock, at the line rate over 64.
+/// A word comes with `o_valid`, 32 cycles out of 33. Until blocks are locked,
+/// and while the error rate is high, every word is a local fault (the
+/// sequence ordered set `0x0100009c` in both halves), as the standard's
+/// receiver gives.
+pub module pcs_rx #(
+    /// Cycles in the window of the error-rate monitor: 125 us of this clock
+    /// (20142 at 161.13 MHz). Short only in tests.
+    param BER_CYCLES: u32 = 20142,
+) (
+    i_clk: input clock,
+    i_rst: input reset,
+
+    /// From the GT's receive data, bit 0 first on the wire.
+    i_data: input logic<64>,
+
+    o_rxd  : output logic<64>,
+    o_rxc  : output logic<8> ,
+    o_valid: output logic    ,
+
+    /// Blocks are locked.
+    o_lock: output logic,
+    /// 16 or more invalid sync headers in the last window, while locked.
+    o_hi_ber: output logic,
+    /// One block, locked, that had an invalid header or could not be decoded.
+    o_err: output logic,
+) {
+    const FAULT: logic<64> = 64'h0100_009c_0100_009c;
+
+    var blk  : logic<66>;
+    var valid: logic    ;
+    var slip : logic    ;
+    var lock : logic    ;
+    var plain: logic<64>;
+    var rxd  : logic<64>;
+    var rxc  : logic<8> ;
+    var bad  : logic    ;
+
+    inst u_gear: pcs_rx_gearbox (
+        i_clk  : i_clk ,
+        i_rst  : i_rst ,
+        i_data : i_data,
+        i_slip : slip  ,
+        o_block: blk   ,
+        o_valid: valid ,
+    );
+
+    inst u_lock: pcs_block_lock (
+        i_clk   : i_clk   ,
+        i_rst   : i_rst   ,
+        i_header: blk[1:0],
+        i_valid : valid   ,
+        o_slip  : slip    ,
+        o_lock  : lock    ,
+    );
+
+    // The descrambler runs on every block, locked or not, so it is in step
+    // by the time blocks are locked.
+    inst u_scr: pcs_scrambler #(
+        DESCRAMBLE: 1,
+    ) (
+        i_clk : i_clk    ,
+        i_rst : i_rst    ,
+        i_en  : valid    ,
+        i_data: blk[65:2],
+        o_data: plain    ,
+    );
+
+    inst u_dec: pcs_decode (
+        i_block: {plain, blk[1:0]},
+        o_rxd  : rxd              ,
+        o_rxc  : rxc              ,
+        o_err  : bad              ,
+    );
+
+    // The error-rate monitor: invalid headers in each window of BER_CYCLES.
+    var timer : logic<32>;
+    var ber   : logic<5> ;
+    var hi_ber: logic    ;
+
+    let invalid: logic = valid && blk[0] == blk[1];
+
+    always_ff {
+        if_reset {
+            timer  = 0;
+            ber    = 0;
+            hi_ber = 0;
+        } else if !lock {
+            // As in the standard, the monitor waits for the lock. Counting the
+            // headers seen while searching would raise the high error rate
+            // just as the lock arrives, and drop a window of frames.
+            timer  = 0;
+            ber    = 0;
+            hi_ber = 0;
+        } else if timer == BER_CYCLES - 1 {
+            timer = 0;
+            ber   = 0;
+            if ber <: 16 {
+                hi_ber = 0;
+            }
+        } else {
+            timer = timer + 1;
+            if invalid && ber <: 16 {
+                ber = ber + 1;
+                if ber == 15 {
+                    hi_ber = 1;
+                }
+            }
+        }
+    }
+
+    always_ff {
+        if_reset {
+            o_rxd   = FAULT;
+            o_rxc   = 8'h11;
+            o_valid = 0;
+            o_err   = 0;
+        } else {
+            o_valid = valid;
+            o_err   = valid && lock && bad;
+            if valid {
+                if lock && !hi_ber {
+                    o_rxd = rxd;
+                    o_rxc = rxc;
+                } else {
+                    o_rxd = FAULT;
+                    o_rxc = 8'h11;
+                }
+            }
+        }
+    }
+
+    assign o_lock   = lock;
+    assign o_hi_ber = hi_ber;
+}

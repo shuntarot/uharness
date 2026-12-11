@@ -16,6 +16,7 @@ pub mod feasibility;
 // `gen` is reserved in Rust 2024, so the module is `generate`. The subcommand
 // is still `gen`.
 pub mod generate;
+pub mod gt;
 pub mod heartbeat;
 pub mod json;
 pub mod manifest;

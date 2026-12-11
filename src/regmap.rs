@@ -111,6 +111,30 @@ pub const MODEL_REGISTERS: [(&str, usize, Access); 5] = [
     ("wr_beats", 32, Access::ReadOnly),
 ];
 
+/// The registers of a `gt` bundle, `<bundle>_<name>`: name, width, access.
+/// A bundle with a PCS also has `pcs_err` (`GT_PCS_REGISTERS`).
+///
+/// `control` and `status` are bit fields; `GT_CONTROL_*` and `GT_STATUS_*`
+/// give the bits, and `hio gt` reads them by these names.
+pub const GT_REGISTERS: [(&str, usize, Access); 4] = [
+    ("control", 16, Access::ReadWrite),
+    ("status", 8, Access::ReadOnly),
+    ("prbs_err", 32, Access::ReadOnly),
+    ("refclk", 32, Access::ReadOnly),
+];
+
+/// The registers a `gt` bundle with a PCS adds: the blocks the receiver could
+/// not decode while locked.
+pub const GT_PCS_REGISTERS: [(&str, usize, Access); 1] = [("pcs_err", 32, Access::ReadOnly)];
+
+// The bits of `control` and `status`. `hio gt` reads them too, so they live
+// in `hns-regs`.
+pub use hns_regs::gt::{
+    CONTROL_LOOPBACK as GT_CONTROL_LOOPBACK, CONTROL_PRBS as GT_CONTROL_PRBS,
+    CONTROL_PRBS_CLEAR as GT_CONTROL_PRBS_CLEAR, CONTROL_RESET as GT_CONTROL_RESET,
+    CONTROL_TX_INHIBIT as GT_CONTROL_TX_INHIBIT,
+};
+
 /// The seed of every stall stage. A stage reloads it while the DUT is in
 /// reset, so write it before `dut_reset` is released.
 pub const SEED_NAME: &str = "harness_seed";
@@ -899,6 +923,34 @@ pub fn build(
         }
     }
 
+    // GTs: control, status, and the counts. A `gt` bundle without a PCS has
+    // no binding (no DUT port), so the manifest is read directly.
+    for (bundle, declared) in &manifest.bundle {
+        if declared.backing != Backing::Gt {
+            continue;
+        }
+        let pcs: &[(&str, usize, Access)] = if declared.pcs.is_some() {
+            &GT_PCS_REGISTERS
+        } else {
+            &[]
+        };
+        for &(name, width, access) in GT_REGISTERS.iter().chain(pcs) {
+            registers.push(Register {
+                name: format!("{bundle}_{name}"),
+                kind: Kind::Terminator,
+                offset,
+                words: 1,
+                width,
+                access,
+                bundle: Some(bundle.clone()),
+                value: None,
+                self_clearing: None,
+                role: Some(name),
+            });
+            offset += WORD_BITS / 8;
+        }
+    }
+
     // The APB transfers the slave ended with `pslverr`. A write is answered
     // before its transfer ends, so the error cannot come back with it; the
     // host reads the count instead, before and after.
@@ -1667,7 +1719,8 @@ fn clear_on(
         | Contract::ValidOnly
         | Contract::Axi
         | Contract::Corebus
-        | Contract::Apb => {
+        | Contract::Apb
+        | Contract::Xgmii => {
             return None;
         }
     };

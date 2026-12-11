@@ -235,7 +235,7 @@ pub(crate) fn not_checked_items(
     if pins {
         items.push(Item::new(
             "pin_timing",
-            "the timing of the [pin] ports. The XDC gives each its pin and IOSTANDARD but no input or output delay, and an input with `sync = false` reaches the DUT as it is. State the delays in `[vivado] tcl` if they matter",
+            "the timing of the [pin] ports. The XDC gives each its pin and IOSTANDARD but no input or output delay, and an input with `sync = false` reaches the DUT as it is. State the delays in `[vivado] xdc` if they matter",
         ));
     }
     // `$sv::` sources are not read. Whether they arrive depends on the DUT's

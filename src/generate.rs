@@ -414,6 +414,26 @@ pub fn run(
                 )?);
             }
         }
+        // The GTs: the IP recipe, the pins, and one wrapper per quad.
+        if emit::has_gt(&plan) {
+            written.push(write(
+                &out.join("syn").join("gt.tcl"),
+                &emit::gt_tcl(&plan),
+                "GT IP (Tcl)",
+            )?);
+            written.push(write(
+                &out.join("syn").join("gt.xdc"),
+                &emit::gt_xdc(&plan),
+                "GT pins (XDC)",
+            )?);
+            for quad in &plan.board().gts {
+                written.push(write(
+                    &out.join("syn").join(format!("{}.v", quad.wrap_name())),
+                    &emit::gt_wrap(quad),
+                    "GT quad wrapper (Verilog)",
+                )?);
+            }
+        }
         written.push(write(
             &out.join("syn").join("harness.xdc"),
             &emit::harness_xdc(
@@ -438,6 +458,13 @@ pub fn run(
                 &out.join("syn").join("user.tcl"),
                 &tcl,
                 "user synthesis settings (Tcl)",
+            )?);
+        }
+        for (name, xdc) in emit::user_xdc(&plan) {
+            written.push(write(
+                &out.join("syn").join(name),
+                &xdc,
+                "user constraints (XDC)",
             )?);
         }
         written.push(write(

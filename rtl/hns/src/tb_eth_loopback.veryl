@@ -1,0 +1,375 @@
+/// Frames from one clock, through the MAC and the PCS over a line, back to
+/// another clock: the parts a `mac` layer would use, end to end.
+///
+/// frame_gen -> frame_fifo -> mac_tx -> pcs_tx -> line -> pcs_rx -> mac_rx
+/// -> frame_fifo -> frame_check
+///
+/// The generator and the checker run on the DUT clock, the rest on the GT
+/// clock. The line starts 37 bits into the stream, so the receiver has to
+/// find the blocks first. Frames of every length arrive whole and in order;
+/// a flipped bit costs exactly the frame it lands in.
+#[test(eth_loopback_carries_frames_end_to_end)]
+module test_eth_loopback {
+    inst dclk: $tb::clock_gen #( period: 3 );
+    inst gclk: $tb::clock_gen #( period: 2 );
+    inst drst: $tb::reset_gen (
+        clk: dclk,
+    );
+    inst grst: $tb::reset_gen (
+        clk: gclk,
+    );
+
+    const OFFSET: u32 = 37;
+    const DEPTH : u32 = 4096;
+
+    // ---- DUT clock: the generator ----
+    var g_start: logic    ;
+    var g_count: logic<16>;
+    var g_lmin : logic<14>;
+    var g_lmax : logic<14>;
+    var g_lstep: logic<14>;
+    var g_gap  : logic<8> ;
+    var busy   : logic    ;
+    var gv     : logic    ;
+    var gd     : logic<64>;
+    var gk     : logic<8> ;
+    var gl     : logic    ;
+
+    inst u_gen: frame_gen (
+        i_clk     : dclk               ,
+        i_rst     : drst               ,
+        i_start   : g_start            ,
+        i_count   : g_count            ,
+        i_dmac    : 48'h01_0000_0000_02,
+        i_smac    : 48'h00_0000_0000_02,
+        i_len_min : g_lmin             ,
+        i_len_max : g_lmax             ,
+        i_len_step: g_lstep            ,
+        i_gap     : g_gap              ,
+        i_bad     : 1'b0               ,
+        o_busy    : busy               ,
+        o_tvalid  : gv                 ,
+        o_tdata   : gd                 ,
+        o_tkeep   : gk                 ,
+        o_tlast   : gl                 ,
+        o_tuser   : _                  ,
+    );
+
+    // ---- DUT clock to GT clock: whole frames only, as mac_tx needs ----
+    var tv     : logic    ;
+    var td     : logic<64>;
+    var tk     : logic<8> ;
+    var tl     : logic    ;
+    var tr     : logic    ;
+    var tx_full: logic    ;
+
+    inst u_txq: frame_fifo #(
+        DEPTH: DEPTH,
+    ) (
+        is_clk     : dclk   ,
+        is_rst     : drst   ,
+        is_tvalid  : gv     ,
+        is_tdata   : gd     ,
+        is_tkeep   : gk     ,
+        is_tlast   : gl     ,
+        is_tuser   : 1'b0   ,
+        os_tready  : _      ,
+        os_ev_frame: _      ,
+        os_ev_bad  : _      ,
+        os_ev_full : tx_full,
+        id_clk     : gclk   ,
+        id_rst     : grst   ,
+        od_tvalid  : tv     ,
+        od_tdata   : td     ,
+        od_tkeep   : tk     ,
+        od_tlast   : tl     ,
+        id_tready  : tr     ,
+    );
+
+    // ---- GT clock: MAC and PCS ----
+    var txd  : logic<64>;
+    var txc  : logic<8> ;
+    var ready: logic    ;
+    var abort: logic    ;
+    var tx   : logic<64>;
+    var prev : logic<64>;
+    var line : logic<64>;
+    var flip : logic<64>;
+    var rxd  : logic<64>;
+    var rxc  : logic<8> ;
+    var valid: logic    ;
+    var lock : logic    ;
+
+    inst u_mac_tx: mac_tx (
+        i_clk     : gclk ,
+        i_rst     : grst ,
+        i_tvalid  : tv   ,
+        i_tdata   : td   ,
+        i_tkeep   : tk   ,
+        i_tlast   : tl   ,
+        o_tready  : tr   ,
+        o_txd     : txd  ,
+        o_txc     : txc  ,
+        i_ready   : ready,
+        o_ev_frame: _    ,
+        o_ev_abort: abort,
+    );
+
+    inst u_pcs_tx: pcs_tx (
+        i_clk  : gclk ,
+        i_rst  : grst ,
+        i_txd  : txd  ,
+        i_txc  : txc  ,
+        o_ready: ready,
+        o_data : tx   ,
+    );
+
+    var both: logic<128>;
+    always_ff (gclk) {
+        prev = tx;
+    }
+    always_comb {
+        both = {tx, prev} >> OFFSET;
+    }
+    assign line = both[63:0] ^ flip;
+
+    inst u_pcs_rx: pcs_rx (
+        i_clk   : gclk ,
+        i_rst   : grst ,
+        i_data  : line ,
+        o_rxd   : rxd  ,
+        o_rxc   : rxc  ,
+        o_valid : valid,
+        o_lock  : lock ,
+        o_hi_ber: _    ,
+        o_err   : _    ,
+    );
+
+    var rv: logic    ;
+    var rd: logic<64>;
+    var rk: logic<8> ;
+    var rl: logic    ;
+    var ru: logic    ;
+
+    inst u_mac_rx: mac_rx (
+        i_clk     : gclk ,
+        i_rst     : grst ,
+        i_rxd     : rxd  ,
+        i_rxc     : rxc  ,
+        i_valid   : valid,
+        o_tvalid  : rv   ,
+        o_tdata   : rd   ,
+        o_tkeep   : rk   ,
+        o_tlast   : rl   ,
+        o_tuser   : ru   ,
+        o_ev_frame: _    ,
+        o_ev_crc  : _    ,
+        o_ev_err  : _    ,
+    );
+
+    // ---- GT clock to DUT clock: bad frames dropped ----
+    var rx_kept: logic    ;
+    var rx_bad : logic    ;
+    var rx_full: logic    ;
+    var ov     : logic    ;
+    var od     : logic<64>;
+    var ok     : logic<8> ;
+    var ol     : logic    ;
+    var cr     : logic    ;
+
+    inst u_rxq: frame_fifo #(
+        DEPTH: DEPTH,
+    ) (
+        is_clk     : gclk   ,
+        is_rst     : grst   ,
+        is_tvalid  : rv     ,
+        is_tdata   : rd     ,
+        is_tkeep   : rk     ,
+        is_tlast   : rl     ,
+        is_tuser   : ru     ,
+        os_tready  : _      ,
+        os_ev_frame: rx_kept,
+        os_ev_bad  : rx_bad ,
+        os_ev_full : rx_full,
+        id_clk     : dclk   ,
+        id_rst     : drst   ,
+        od_tvalid  : ov     ,
+        od_tdata   : od     ,
+        od_tkeep   : ok     ,
+        od_tlast   : ol     ,
+        id_tready  : cr     ,
+    );
+
+    // ---- DUT clock: the checker ----
+    var c_frames: logic<32>;
+    var c_derr  : logic<32>;
+    var c_oerr  : logic<32>;
+    var c_len   : logic<14>;
+
+    inst u_chk: frame_check (
+        i_clk      : dclk    ,
+        i_rst      : drst    ,
+        i_clear    : 1'b0    ,
+        i_stall    : 1'b0    ,
+        i_block    : 1'b0    ,
+        i_tvalid   : ov      ,
+        i_tdata    : od      ,
+        i_tkeep    : ok      ,
+        i_tlast    : ol      ,
+        i_tuser    : 1'b0    ,
+        o_tready   : cr      ,
+        o_frames   : c_frames,
+        o_bytes    : _       ,
+        o_data_err : c_derr  ,
+        o_order_err: c_oerr  ,
+        o_last_dmac: _       ,
+        o_last_smac: _       ,
+        o_last_len : c_len   ,
+    );
+
+    // Counts in the GT clock.
+    var n_kept : logic<32>;
+    var n_bad  : logic<32>;
+    var n_lost : logic<32>; // dropped for want of room, either way
+    var n_abort: logic<32>;
+
+    always_ff (gclk, grst) {
+        if_reset {
+            n_kept  = 0;
+            n_bad   = 0;
+            n_lost  = 0;
+            n_abort = 0;
+        } else {
+            n_kept  = n_kept + {31'b0, rx_kept};
+            n_bad   = n_bad + {31'b0, rx_bad};
+            n_lost  = n_lost + {31'b0, rx_full};
+            n_abort = n_abort + {31'b0, abort};
+        }
+    }
+
+    // Beats mac_tx has taken, to flip a bit in the middle of a frame.
+    var n_txbeats: logic<32>;
+
+    always_ff (gclk, grst) {
+        if_reset {
+            n_txbeats = 0;
+        } else if tv && tr {
+            n_txbeats = n_txbeats + 1;
+        }
+    }
+
+    var n_txfull: logic<32>;
+
+    always_ff (dclk, drst) {
+        if_reset {
+            n_txfull = 0;
+        } else {
+            n_txfull = n_txfull + {31'b0, tx_full};
+        }
+    }
+
+    // Sends `count` frames and waits until the checker has seen `want`.
+    function run (
+        count: input logic<16>,
+        lmin : input logic<14>,
+        lmax : input logic<14>,
+        lstep: input logic<14>,
+        gap  : input logic<8> ,
+        want : input logic<32>,
+    ) {
+        g_count = count;
+        g_lmin  = lmin;
+        g_lmax  = lmax;
+        g_lstep = lstep;
+        g_gap   = gap;
+        g_start = 1;
+        dclk.next(1);
+        g_start = 0;
+        dclk.next(2);
+        for _i in 0..2000000 {
+            if busy || c_frames <: want {
+                dclk.next(1);
+            }
+        }
+        dclk.next(50);
+    }
+
+    // A clock runs only while a process waits on it, so each clock gets a
+    // process of its own.
+    initial {
+        for _i in 0..100000000 {
+            dclk.next(1);
+        }
+    }
+
+    initial {
+        for _i in 0..100000000 {
+            gclk.next(1);
+        }
+    }
+
+    var mark: logic<32>;
+
+    initial {
+        g_start = 0;
+        g_count = 0;
+        g_lmin  = 60;
+        g_lmax  = 60;
+        g_lstep = 0;
+        g_gap   = 0;
+        flip    = 0;
+
+        drst.assert(dclk);
+        grst.assert(gclk);
+
+        // The receiver finds the blocks while the transmitter sends idles.
+        for _i in 0..100000 {
+            if !lock {
+                gclk.next(1);
+            }
+        }
+        $assert(lock, "the receiver locks");
+
+        // 1. Every length from 60 to 1514.
+        run(300, 60, 1514, 5, 20, 300);
+        $assert(c_frames == 300 && c_derr == 0 && c_oerr == 0, "1: all arrive in order");
+        $assert(n_kept == 300 && n_bad == 0 && n_lost == 0, "1: none dropped");
+
+        // 2. Jumbo frames.
+        run(4, 9000, 9000, 0, 200, 304);
+        $assert(c_frames == 304 && c_derr == 0 && c_len == 9000, "2: jumbo");
+
+        // 3. One flipped bit, in the middle of a jumbo frame: that frame is
+        //    dropped, and the next ones arrive.
+        g_count = 3;
+        g_lmin  = 9000;
+        g_lmax  = 9000;
+        g_lstep = 0;
+        g_gap   = 200;
+        mark    = n_txbeats;
+        g_start = 1;
+        dclk.next(1);
+        g_start = 0;
+        for _i in 0..100000 {
+            if n_txbeats <: mark + 500 {
+                gclk.next(1);
+            }
+        }
+        flip = 64'h0000_0100_0000_0000;
+        gclk.next(1);
+        flip = 0;
+        mark = c_frames;
+        for _i in 0..2000000 {
+            if busy || c_frames <: mark + 2 {
+                dclk.next(1);
+            }
+        }
+        dclk.next(2000);
+        $assert(n_bad == 1, "3: the hit frame is dropped");
+        $assert(c_frames == 306 && c_derr == 0 && c_oerr == 1, "3: the rest arrive");
+
+        $assert(n_lost == 0 && n_txfull == 0, "no frame lost for room");
+        $assert(n_abort == 0, "mac_tx never ran dry inside a frame");
+        $finish();
+    }
+}

@@ -3991,6 +3991,8 @@ pub fn check_claimed(
             }
             (None, _) => match declared.backing {
                 Backing::Reg => ("a `reg` bundle", &[][..]),
+                // The PCS: `Manifest::validate` already refused other keys.
+                Backing::Gt => continue,
                 // Only the transfer-level shape reaches host memory. The
                 // contract check names the roles it needs.
                 Backing::HostMem => continue,

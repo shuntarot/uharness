@@ -1,0 +1,98 @@
+/// `hns::pcs_scrambler` matches a bit-at-a-time model of 1 + x^39 + x^58, and
+/// the descrambler gets back what was scrambled. The descrambler starts
+/// late, with a history that does not match: from its second block on, it is
+/// in step anyway.
+#[test(pcs_scrambler_round_trips)]
+module test_pcs_scrambler {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var en_s : logic    ;
+    var en_d : logic    ;
+    var data : logic<64>;
+    var line : logic<64>;
+    var back : logic<64>;
+    var model: logic<58>;
+    var want : logic<64>;
+    var bad_s: logic<32>;
+    var bad_d: logic<32>;
+
+    inst u_s: pcs_scrambler #(
+        DESCRAMBLE: 0,
+    ) (
+        i_clk : clk ,
+        i_rst : rst ,
+        i_en  : en_s,
+        i_data: data,
+        o_data: line,
+    );
+
+    inst u_d: pcs_scrambler #(
+        DESCRAMBLE: 1,
+    ) (
+        i_clk : clk ,
+        i_rst : rst ,
+        i_en  : en_d,
+        i_data: line,
+        o_data: back,
+    );
+
+    // The model: one bit at a time, bit 0 first. `model` is the last 58 line
+    // bits, bit 57 the most recent.
+    function scramble_bits (
+        history: input  logic<58>,
+        d      : input  logic<64>,
+        next   : output logic<58>,
+    ) -> logic<64> {
+        var h: logic<58>;
+        var s: logic<64>;
+        h = history;
+        for j in 0..64 {
+            s[j] = d[j] ^ h[19] ^ h[0];
+            h    = {s[j], h[57:1]};
+        }
+        next = h;
+        return s;
+    }
+
+    initial {
+        en_s  = 0;
+        en_d  = 0;
+        data  = 0;
+        model = 0;
+        bad_s = 0;
+        bad_d = 0;
+        rst.assert(4);
+        clk.next(2);
+
+        // The scrambler alone for 10 blocks: the descrambler's history stays
+        // 0 and no longer matches.
+        en_s = 1;
+        for i in 0..10 {
+            data = {i as 32, 32'hdead_beef} ^ 64'h0123_4567_89ab_cdef;
+            want = scramble_bits(model, data, model);
+            if line != want {
+                bad_s = bad_s + 1;
+            }
+            clk.next(1);
+        }
+        $assert(bad_s == 0, "the scrambler matches the model");
+
+        // Both now. The first descrambled block may be wrong; none after it.
+        en_d = 1;
+        for i in 0..40 {
+            data = {(i as 32) * 32'h9e37_79b9, ~(i as 32)} ^ 64'hfedc_ba98_7654_3210;
+            want = scramble_bits(model, data, model);
+            if line != want {
+                bad_s = bad_s + 1;
+            }
+            if i != 0 && back != data {
+                bad_d = bad_d + 1;
+            }
+            clk.next(1);
+        }
+        $assert(bad_s == 0, "the scrambler still matches the model");
+        $assert(bad_d == 0, "the descrambler is in step from its second block");
+        $finish();
+    }
+}

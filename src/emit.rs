@@ -723,6 +723,396 @@ fn board_link(board: &hns_targets::Pcie) -> (u32, u32, &'static str, u32) {
     (generation, lanes, width, mhz)
 }
 
+/// The optional ports of the GT IP the harness uses. The rest of the IP's
+/// ports are always there.
+const GT_OPTIONAL_PORTS: &str = "loopback_in txprbssel_in rxprbssel_in rxprbserr_out rxprbslocked_out rxprbscntreset_in txprbsforceerr_in txpolarity_in rxpolarity_in txdiffctrl_in txinhibit_in";
+
+/// Whether the harness has a `gt` bundle (and therefore `syn/gt.tcl`).
+pub fn has_gt(plan: &Plan) -> bool {
+    plan.board.as_ref().is_some_and(|b| !b.gts.is_empty())
+}
+
+/// `hns/syn/gt.tcl`: one GT IP per quad. `ip.tcl` sources it.
+///
+/// The preset is 10GBASE-R; the line rate and the reference clock come from
+/// the plan, and the IP picks the PLL's dividers. The GT is raw: the preset's 64b/66b gearbox is turned
+/// off, because the GT's PRBS checker never locks through it (measured on
+/// hardware). A 64b/66b gearbox belongs in the fabric. The receive user clocks
+/// are made outside the IP (`LOCATE_RX_USER_CLOCKING`): inside, the IP makes
+/// one for all its channels, but each lane receives on its own recovered
+/// clock.
+pub fn gt_tcl(plan: &Plan) -> String {
+    let mut out = header_tcl();
+    out.push_str("#\n# The GTs of the `gt` bundles: one IP per quad.\n");
+    let freerun = plan.board().clocks.window_output().freq_mhz;
+    for quad in &plan.board().gts {
+        let ip = quad.ip_name();
+        let channels: Vec<&str> = quad.lanes.iter().map(|l| l.channel.as_str()).collect();
+        let master = channels[0];
+        let refclk: Vec<String> = channels
+            .iter()
+            .map(|c| format!("{c} clk{}", quad.refclk_index))
+            .collect();
+        out.push_str(&format!(
+            "\n# Quad {}: {}\n",
+            quad.bank,
+            quad.lanes
+                .iter()
+                .map(|l| format!("{} ({}, {})", l.bundle, l.lane, l.channel))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        out.push_str(&format!(
+            "create_ip -name gtwizard_ultrascale -vendor xilinx.com -library ip -module_name {ip} -dir $ip_dir -force\n"
+        ));
+        // The preset first: it overwrites what it covers.
+        out.push_str(&format!(
+            "set_property CONFIG.preset {{{}-10GBASE-R}} [get_ips {ip}]\n",
+            quad.gt.name().to_uppercase()
+        ));
+        out.push_str("set_property -dict [list \\\n");
+        out.push_str(&format!(
+            "    CONFIG.CHANNEL_ENABLE {{{}}} \\\n",
+            channels.join(" ")
+        ));
+        out.push_str(&format!("    CONFIG.TX_MASTER_CHANNEL {{{master}}} \\\n"));
+        out.push_str(&format!("    CONFIG.RX_MASTER_CHANNEL {{{master}}} \\\n"));
+        out.push_str(&format!(
+            "    CONFIG.TX_REFCLK_SOURCE {{{}}} \\\n",
+            refclk.join(" ")
+        ));
+        out.push_str(&format!(
+            "    CONFIG.RX_REFCLK_SOURCE {{{}}} \\\n",
+            refclk.join(" ")
+        ));
+        out.push_str(&format!(
+            "    CONFIG.TX_USER_DATA_WIDTH {{{}}} \\\n",
+            crate::gt::USER_DATA_BITS
+        ));
+        out.push_str(&format!(
+            "    CONFIG.RX_USER_DATA_WIDTH {{{}}} \\\n",
+            crate::gt::USER_DATA_BITS
+        ));
+        // Stated even where the preset agrees: the target and the manifest
+        // decide them, and the check has already seen the PLL can make it.
+        out.push_str(&format!(
+            "    CONFIG.TX_LINE_RATE {{{}}} \\\n",
+            quad.line_gbps
+        ));
+        out.push_str(&format!(
+            "    CONFIG.RX_LINE_RATE {{{}}} \\\n",
+            quad.line_gbps
+        ));
+        out.push_str(&format!(
+            "    CONFIG.TX_REFCLK_FREQUENCY {{{}}} \\\n",
+            quad.refclk_mhz
+        ));
+        out.push_str(&format!(
+            "    CONFIG.RX_REFCLK_FREQUENCY {{{}}} \\\n",
+            quad.refclk_mhz
+        ));
+        // Raw, with the TX and RX buffers: no gearbox, and no buffer-bypass
+        // controller to run.
+        out.push_str("    CONFIG.TX_DATA_ENCODING {RAW} \\\n");
+        out.push_str("    CONFIG.RX_DATA_DECODING {RAW} \\\n");
+        out.push_str("    CONFIG.TX_INT_DATA_WIDTH {32} \\\n");
+        out.push_str("    CONFIG.RX_INT_DATA_WIDTH {32} \\\n");
+        out.push_str("    CONFIG.TX_BUFFER_MODE {1} \\\n");
+        out.push_str("    CONFIG.RX_BUFFER_MODE {1} \\\n");
+        out.push_str(&format!("    CONFIG.FREERUN_FREQUENCY {{{freerun}}} \\\n"));
+        // The preset puts both user clockings outside the IP. Transmit stays
+        // inside: the quad sends on one clock.
+        out.push_str("    CONFIG.LOCATE_TX_USER_CLOCKING {CORE} \\\n");
+        out.push_str("    CONFIG.LOCATE_RX_USER_CLOCKING {EXAMPLE_DESIGN} \\\n");
+        out.push_str(&format!(
+            "    CONFIG.ENABLE_OPTIONAL_PORTS {{{GT_OPTIONAL_PORTS}}} \\\n"
+        ));
+        out.push_str(&format!("] [get_ips {ip}]\n"));
+    }
+    out
+}
+
+/// `hns/syn/gt.xdc`: the reference clock pins and their clocks, and the lane
+/// pins.
+///
+/// The IP places its channels itself. The lane pins are set as well, so a
+/// description whose pins and sites disagree fails in Vivado instead of
+/// building something else.
+pub fn gt_xdc(plan: &Plan) -> String {
+    let mut out = header_tcl();
+    out.push_str("#\n# GT pins, from the target description.\n");
+    for quad in &plan.board().gts {
+        let bank = &quad.bank;
+        out.push_str(&format!("\n# Quad {bank}\n"));
+        out.push_str(&format!(
+            "set_property PACKAGE_PIN {} [get_ports {{ i_gt_{bank}_refclk_p }}]\n",
+            quad.refclk_pin_p
+        ));
+        out.push_str(&format!(
+            "create_clock -period {:.3} -name gt_{bank}_refclk [get_ports {{ i_gt_{bank}_refclk_p }}]\n",
+            1000.0 / quad.refclk_mhz
+        ));
+        for lane in &quad.lanes {
+            let b = &lane.bundle;
+            out.push_str(&format!(
+                "set_property PACKAGE_PIN {} [get_ports {{ i_gt_{b}_rx_p }}]\n",
+                lane.rx_p
+            ));
+            out.push_str(&format!(
+                "set_property PACKAGE_PIN {} [get_ports {{ o_gt_{b}_tx_p }}]\n",
+                lane.tx_p
+            ));
+        }
+    }
+    out
+}
+
+/// `hns/syn/hns_gt_<bank>_wrap.v`: the GT IP of one quad with its clock
+/// buffers, with one set of ports per lane.
+///
+/// Verilog, because it is only primitives and the IP: the reference clock
+/// buffer, the receive clock buffers, and the IP's vectors split per lane.
+/// It follows the IP's own example design. The logic around it is Veryl
+/// (`gt_top_body`).
+pub fn gt_wrap(quad: &crate::gt::QuadPlan) -> String {
+    let mut out = header_tcl().replace('#', "//");
+    let n = quad.lanes.len();
+    let gt = quad.gt.name();
+    let diff_bits = quad.gt.tx_diffctrl_bits();
+    out.push_str("//\n// The GT IP of one quad, its reference clock buffer, and a receive clock\n");
+    out.push_str("// per lane. The IP's per-channel vectors are split into per-lane ports.\n");
+    out.push_str("`default_nettype none\n\n");
+    // Each entry is a declaration with the comment lines that go above it.
+    let mut ports: Vec<(Vec<String>, String)> = vec![
+        (vec![], "input  wire refclk_p".into()),
+        (vec![], "input  wire refclk_n".into()),
+        (
+            vec!["The IP's reset controller runs on it; it must run before the GT.".into()],
+            "input  wire freerun_clk".into(),
+        ),
+        (vec![], "input  wire reset_all".into()),
+        (
+            vec!["The reference clock, for counting.".into()],
+            "output wire refclk".into(),
+        ),
+        (
+            vec!["The transmit user clock of the quad, and when it runs.".into()],
+            "output wire tx_clk".into(),
+        ),
+        (vec![], "output wire tx_active".into()),
+        (
+            vec!["In `tx_clk` and the first lane's `rx_clk`, as the IP gives them.".into()],
+            "output wire tx_done".into(),
+        ),
+        (vec![], "output wire rx_done".into()),
+    ];
+    for lane in &quad.lanes {
+        let b = &lane.bundle;
+        let mut lane_ports: Vec<(Vec<String>, String)> = vec![
+            (
+                vec![format!("{} ({})", lane.lane, lane.channel)],
+                format!("input  wire {b}_rx_p"),
+            ),
+            (vec![], format!("input  wire {b}_rx_n")),
+            (vec![], format!("output wire {b}_tx_p")),
+            (vec![], format!("output wire {b}_tx_n")),
+            (vec![], format!("output wire {b}_rx_clk")),
+            (vec![], format!("output wire {b}_rx_active")),
+            (vec![], format!("output wire {b}_power_good")),
+            (vec![], format!("input  wire [2:0] {b}_loopback")),
+            (
+                vec!["In `tx_clk`.".into()],
+                format!("input  wire {b}_tx_inhibit"),
+            ),
+            (vec![], format!("input  wire [3:0] {b}_tx_prbs")),
+            (
+                vec![format!("In `{b}_rx_clk`.")],
+                format!("input  wire [3:0] {b}_rx_prbs"),
+            ),
+            (vec![], format!("input  wire {b}_prbs_clear")),
+            (vec![], format!("output wire {b}_prbs_err")),
+            (vec![], format!("output wire {b}_prbs_locked")),
+            (
+                vec!["In `tx_clk`, bit 0 first on the wire.".into()],
+                format!("input  wire [63:0] {b}_tx_data"),
+            ),
+            (
+                vec![format!("In `{b}_rx_clk`, bit 0 first on the wire.")],
+                format!("output wire [63:0] {b}_rx_data"),
+            ),
+        ];
+        ports.append(&mut lane_ports);
+    }
+    out.push_str(&format!("module {} (\n", quad.wrap_name()));
+    let last = ports.len() - 1;
+    for (i, (comments, decl)) in ports.iter().enumerate() {
+        for comment in comments {
+            out.push_str(&format!("    // {comment}\n"));
+        }
+        let comma = if i == last { "" } else { "," };
+        out.push_str(&format!("    {decl}{comma}\n"));
+    }
+    out.push_str(");\n\n");
+
+    // The reference clock. `ODIV2` is the clock undivided
+    // (`REFCLK_HROW_CK_SEL = 00`), and a BUFG_GT takes it to the fabric.
+    out.push_str("    wire gtrefclk;\n    wire refclk_odiv2;\n");
+    out.push_str(&format!("    {} #(\n        .REFCLK_EN_TX_PATH  (1'b0),\n        .REFCLK_HROW_CK_SEL (2'b00),\n        .REFCLK_ICNTL_RX    (2'b00)\n    ) u_refclk (\n        .I     (refclk_p),\n        .IB    (refclk_n),\n        .CEB   (1'b0),\n        .O     (gtrefclk),\n        .ODIV2 (refclk_odiv2)\n    );\n", quad.gt.refclk_buffer()));
+    out.push_str("    BUFG_GT u_refclk_bufg (\n        .CE      (1'b1),\n        .CEMASK  (1'b0),\n        .CLR     (1'b0),\n        .CLRMASK (1'b0),\n        .DIV     (3'd0),\n        .I       (refclk_odiv2),\n        .O       (refclk)\n    );\n\n");
+
+    let rev = |f: &dyn Fn(&str) -> String| {
+        quad.lanes
+            .iter()
+            .rev()
+            .map(|l| f(&l.bundle))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    out.push_str(&format!("    wire [{}:0] txpmaresetdone;\n", n - 1));
+    out.push_str(&format!("    wire [{}:0] rxpmaresetdone;\n", n - 1));
+    out.push_str(&format!("    wire [{}:0] rxoutclk;\n", n - 1));
+    out.push_str(&format!("    wire [{}:0] rxusrclk;\n", n - 1));
+    out.push_str(&format!("    wire [{}:0] rxusrclk2;\n", n - 1));
+    out.push_str(&format!("    wire [{}:0] rx_active;\n", n - 1));
+    for (i, lane) in quad.lanes.iter().enumerate() {
+        let b = &lane.bundle;
+        out.push_str(&format!(
+            "\n    // {b}: the receive clocks, as the IP's helper makes them.\n"
+        ));
+        out.push_str("    // RXOUTCLK is the line rate over 32 bits: RXUSRCLK is it, RXUSRCLK2 half of it.\n");
+        out.push_str(&format!("    wire {b}_rx_reset = ~rxpmaresetdone[{i}];\n"));
+        out.push_str(&format!(
+            "    BUFG_GT u_{b}_rxusrclk (\n        .CE      (1'b1),\n        .CEMASK  (1'b0),\n        .CLR     ({b}_rx_reset),\n        .CLRMASK (1'b0),\n        .DIV     (3'd0),\n        .I       (rxoutclk[{i}]),\n        .O       (rxusrclk[{i}])\n    );\n"
+        ));
+        out.push_str(&format!(
+            "    BUFG_GT u_{b}_rxusrclk2 (\n        .CE      (1'b1),\n        .CEMASK  (1'b0),\n        .CLR     ({b}_rx_reset),\n        .CLRMASK (1'b0),\n        .DIV     (3'd1),\n        .I       (rxoutclk[{i}]),\n        .O       (rxusrclk2[{i}])\n    );\n"
+        ));
+        out.push_str(&format!(
+            "    (* ASYNC_REG = \"TRUE\" *) reg {b}_rx_active_meta = 1'b0;\n    (* ASYNC_REG = \"TRUE\" *) reg {b}_rx_active_sync = 1'b0;\n"
+        ));
+        out.push_str(&format!(
+            "    always @(posedge rxusrclk2[{i}], posedge {b}_rx_reset) begin\n        if ({b}_rx_reset) begin\n            {b}_rx_active_meta <= 1'b0;\n            {b}_rx_active_sync <= 1'b0;\n        end else begin\n            {b}_rx_active_meta <= 1'b1;\n            {b}_rx_active_sync <= {b}_rx_active_meta;\n        end\n    end\n"
+        ));
+        out.push_str(&format!(
+            "    assign rx_active[{i}] = {b}_rx_active_sync;\n"
+        ));
+        out.push_str(&format!("    assign {b}_rx_active = {b}_rx_active_sync;\n"));
+        out.push_str(&format!("    assign {b}_rx_clk = rxusrclk2[{i}];\n"));
+    }
+
+    out.push_str(&format!("\n    {} u_ip (\n", quad.ip_name()));
+    let mut ports: Vec<(String, String)> = vec![
+        (
+            "gtwiz_userclk_tx_reset_in".into(),
+            "~(&txpmaresetdone)".into(),
+        ),
+        ("gtwiz_userclk_tx_srcclk_out".into(), String::new()),
+        ("gtwiz_userclk_tx_usrclk_out".into(), String::new()),
+        ("gtwiz_userclk_tx_usrclk2_out".into(), "tx_clk".into()),
+        ("gtwiz_userclk_tx_active_out".into(), "tx_active".into()),
+        ("gtwiz_userclk_rx_active_in".into(), "&rx_active".into()),
+        ("gtwiz_reset_clk_freerun_in".into(), "freerun_clk".into()),
+        ("gtwiz_reset_all_in".into(), "reset_all".into()),
+        ("gtwiz_reset_tx_pll_and_datapath_in".into(), "1'b0".into()),
+        ("gtwiz_reset_tx_datapath_in".into(), "1'b0".into()),
+        ("gtwiz_reset_rx_pll_and_datapath_in".into(), "1'b0".into()),
+        ("gtwiz_reset_rx_datapath_in".into(), "1'b0".into()),
+        ("gtwiz_reset_rx_cdr_stable_out".into(), String::new()),
+        ("gtwiz_reset_tx_done_out".into(), "tx_done".into()),
+        ("gtwiz_reset_rx_done_out".into(), "rx_done".into()),
+        (
+            "gtwiz_userdata_tx_in".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_tx_data"))),
+        ),
+        (
+            "gtwiz_userdata_rx_out".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_rx_data"))),
+        ),
+        // The example design feeds MGTREFCLK1 here too: the IP's QPLL takes
+        // its reference on this port whichever pin it comes from.
+        ("gtrefclk00_in".into(), "gtrefclk".into()),
+        ("qpll0outclk_out".into(), String::new()),
+        ("qpll0outrefclk_out".into(), String::new()),
+        (
+            format!("{gt}rxn_in"),
+            format!("{{{}}}", rev(&|b| format!("{b}_rx_n"))),
+        ),
+        (
+            format!("{gt}rxp_in"),
+            format!("{{{}}}", rev(&|b| format!("{b}_rx_p"))),
+        ),
+        (
+            format!("{gt}txn_out"),
+            format!("{{{}}}", rev(&|b| format!("{b}_tx_n"))),
+        ),
+        (
+            format!("{gt}txp_out"),
+            format!("{{{}}}", rev(&|b| format!("{b}_tx_p"))),
+        ),
+        (
+            "loopback_in".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_loopback"))),
+        ),
+        ("rxpolarity_in".into(), format!("{{{n}{{1'b0}}}}")),
+        (
+            "rxprbscntreset_in".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_prbs_clear"))),
+        ),
+        (
+            "rxprbssel_in".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_rx_prbs"))),
+        ),
+        ("rxusrclk_in".into(), "rxusrclk".into()),
+        ("rxusrclk2_in".into(), "rxusrclk2".into()),
+        (
+            "txdiffctrl_in".into(),
+            format!(
+                "{{{}}}",
+                quad.lanes
+                    .iter()
+                    .rev()
+                    .map(|l| format!("{diff_bits}'d{}", l.tx_diffctrl))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+        (
+            "txinhibit_in".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_tx_inhibit"))),
+        ),
+        ("txpolarity_in".into(), format!("{{{n}{{1'b0}}}}")),
+        ("txprbsforceerr_in".into(), format!("{{{n}{{1'b0}}}}")),
+        (
+            "txprbssel_in".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_tx_prbs"))),
+        ),
+        (
+            "gtpowergood_out".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_power_good"))),
+        ),
+        ("rxoutclk_out".into(), "rxoutclk".into()),
+        ("rxpmaresetdone_out".into(), "rxpmaresetdone".into()),
+        (
+            "rxprbserr_out".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_prbs_err"))),
+        ),
+        (
+            "rxprbslocked_out".into(),
+            format!("{{{}}}", rev(&|b| format!("{b}_prbs_locked"))),
+        ),
+        ("rxprgdivresetdone_out".into(), String::new()),
+        ("txpmaresetdone_out".into(), "txpmaresetdone".into()),
+        ("txprgdivresetdone_out".into(), String::new()),
+    ];
+    let last = ports.len() - 1;
+    for (i, (port, signal)) in ports.drain(..).enumerate() {
+        let comma = if i == last { "" } else { "," };
+        out.push_str(&format!("        .{port} ({signal}){comma}\n"));
+    }
+    out.push_str("    );\n\nendmodule\n\n`default_nettype wire\n");
+    out
+}
+
 /// `hns/syn/pcie.tcl`: the PCIe hard IP. `ip.tcl` sources it.
 ///
 /// Lanes and generation come from the target. The IDs and the BAR size come
@@ -1640,6 +2030,7 @@ pub fn sim_module(plan: &Plan, prefixes: &DirectionPrefixes) -> String {
         &mut out,
         plan,
         false,
+        false,
         prefixes,
         clocks,
         Domain {
@@ -1980,6 +2371,8 @@ fn core_body(
     // Whether the second window master (the PCIe BAR) is driven from outside.
     // `hns_sim` has no transport, so it passes false even for a PCIe design.
     second_master: bool,
+    // Whether this is `hns_top`, where the GTs are. `hns_sim` has none.
+    in_top: bool,
     prefixes: &DirectionPrefixes,
     clocks: Option<&ClockPlan>,
     d: Domain<'_>,
@@ -2532,6 +2925,64 @@ fn core_body(
         ));
     }
     if !tlp_counts.is_empty() {
+        out.push('\n');
+    }
+
+    // The GT registers. `top_module` drives the read side from the GTs; in
+    // `hns_sim` there is no GT, and they read 0.
+    for bundle in gt_bundles(plan) {
+        let pcs: &[(&str, usize, crate::regmap::Access)] =
+            if plan.loaded.manifest.bundle[bundle].pcs.is_some() {
+                &crate::regmap::GT_PCS_REGISTERS
+            } else {
+                &[]
+            };
+        for &(name, width, access) in crate::regmap::GT_REGISTERS.iter().chain(pcs) {
+            out.push_str(&format!(
+                "    var t_{bundle}_{name}: {domain}{};\n",
+                logic(width)
+            ));
+            if !in_top && access == crate::regmap::Access::ReadOnly {
+                out.push_str(&format!("    assign t_{bundle}_{name} = 0;\n"));
+            }
+        }
+        out.push('\n');
+    }
+
+    // The XGMII of each PCS bundle, as the DUT sees it. In `hns_top` the PCS
+    // runs in the GT's clocks (`gt_top_body`). `hns_sim` has no GT: the PCS
+    // runs on the window clock, and its transmitter feeds its own receiver.
+    for bundle in gt_bundles(plan)
+        .into_iter()
+        .filter(|b| plan.loaded.manifest.bundle[*b].pcs.is_some())
+    {
+        for (role, width, _) in crate::contract::XGMII {
+            let tag = if !in_top {
+                domain.to_string()
+            } else {
+                let side = match role {
+                    crate::manifest::Role::Txd
+                    | crate::manifest::Role::Txc
+                    | crate::manifest::Role::TxReady => crate::clock::GtSide::Tx,
+                    _ => crate::clock::GtSide::Rx,
+                };
+                format!("{} ", gt_domain(plan, bundle, side))
+            };
+            out.push_str(&format!(
+                "    var xg_{bundle}_{}: {tag}{};\n",
+                role.as_str(),
+                logic(width)
+            ));
+        }
+        if !in_top {
+            out.push_str(&format!("    var xg_{bundle}_line: {domain}logic<64>;\n"));
+            out.push_str(&format!(
+                "    inst u_pcs_tx_{bundle}: hns::pcs_tx (\n        i_clk  : {clk},\n        i_rst  : {rst},\n        i_txd  : xg_{bundle}_txd,\n        i_txc  : xg_{bundle}_txc,\n        o_ready: xg_{bundle}_tx_ready,\n        o_data : xg_{bundle}_line,\n    );\n"
+            ));
+            out.push_str(&format!(
+                "    inst u_pcs_rx_{bundle}: hns::pcs_rx (\n        i_clk   : {clk},\n        i_rst   : {rst},\n        i_data  : xg_{bundle}_line,\n        o_rxd   : xg_{bundle}_rxd,\n        o_rxc   : xg_{bundle}_rxc,\n        o_valid : xg_{bundle}_rx_valid,\n        o_lock  : _,\n        o_hi_ber: _,\n        o_err   : _,\n    );\n"
+            ));
+        }
         out.push('\n');
     }
 
@@ -3962,7 +4413,7 @@ fn core_body(
         plan.metadata.project.name, plan.dut.name
     ));
     for port in &plan.dut.ports {
-        let value = connection(plan, clocks, clk, rst, port);
+        let value = connection(plan, clocks, in_top, clk, rst, port);
         out.push_str(&format!("        {}: {value},\n", port.name));
     }
     out.push_str("    );\n");
@@ -5991,6 +6442,7 @@ pub fn top_module(plan: &Plan, prefixes: &DirectionPrefixes, csr_ident: &str) ->
             "    o_pcie_tx_n: output 'pcie logic<{lanes}>,\n\n"
         ));
     }
+    out.push_str(&gt_top_ports(plan));
     if let Some(heartbeat) = &plan.heartbeat {
         out.push_str(&format!(
             "    o_{}: output '{} logic,\n",
@@ -6468,10 +6920,12 @@ pub fn top_module(plan: &Plan, prefixes: &DirectionPrefixes, csr_ident: &str) ->
     }
     out.push_str("    );\n\n");
 
+    out.push_str(&gt_top_decls(plan, csr_ident));
     core_body(
         &mut out,
         plan,
         has_pcie(plan),
+        true,
         prefixes,
         Some(clocks),
         Domain {
@@ -6488,8 +6942,388 @@ pub fn top_module(plan: &Plan, prefixes: &DirectionPrefixes, csr_ident: &str) ->
             .map_or("0".to_string(), |irq| format!("w_{}", irq.port));
         out.push_str(&format!("    assign pcie_intx = {line};\n"));
     }
+    out.push_str(&gt_top_body(plan, csr_ident));
     out.push_str("}\n");
     out
+}
+
+/// The `gt` bundles, by name.
+fn gt_bundles(plan: &Plan) -> Vec<&str> {
+    plan.loaded
+        .manifest
+        .bundle
+        .iter()
+        .filter(|(_, b)| b.backing == crate::manifest::Backing::Gt)
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// The top's GT pins: each quad's reference clock, and each lane.
+fn gt_top_ports(plan: &Plan) -> String {
+    let mut out = String::new();
+    let Some(board) = &plan.board else {
+        return out;
+    };
+    for quad in &board.gts {
+        let q = &quad.bank;
+        out.push_str(&format!("\n    // GT quad {q}.\n"));
+        out.push_str(&format!(
+            "    i_gt_{q}_refclk_p: input 'gt_ref_{q} logic,\n"
+        ));
+        out.push_str(&format!(
+            "    i_gt_{q}_refclk_n: input 'gt_ref_{q} logic,\n"
+        ));
+        for lane in &quad.lanes {
+            let b = &lane.bundle;
+            out.push_str(&format!("    i_gt_{b}_rx_p: input 'gt_rx_{b} logic,\n"));
+            out.push_str(&format!("    i_gt_{b}_rx_n: input 'gt_rx_{b} logic,\n"));
+            out.push_str(&format!("    o_gt_{b}_tx_p: output 'gt_tx_{q} logic,\n"));
+            out.push_str(&format!("    o_gt_{b}_tx_n: output 'gt_tx_{q} logic,\n"));
+        }
+    }
+    out
+}
+
+/// The GT clocks and their resets in `hns_top`, and the DUT resets released
+/// in them. They come before `core_body`, whose DUT instance uses them.
+///
+/// A DUT reset in a GT clock is the window's "the DUT may run" (the harness
+/// is out of reset and the host does not hold `dut_reset`) brought into that
+/// clock, and held while the clock does not run.
+fn gt_top_decls(plan: &Plan, w: &str) -> String {
+    let mut out = String::new();
+    let Some(board) = &plan.board else {
+        return out;
+    };
+    let reset = plan.metadata.build.reset_type;
+    let reset_ty = reset_type_name(reset);
+    // A GT clock's reset is "the clock is not running yet". Active low, that
+    // is the running flag itself.
+    let inverted = if asserted(reset) == 0 { "" } else { "~" };
+    for quad in &board.gts {
+        let q = &quad.bank;
+        out.push_str(&format!("    // GT quad {q}: its clocks.\n"));
+        out.push_str(&format!("    var gt_{q}_tx_clk: 'gt_tx_{q} clock;\n"));
+        out.push_str(&format!("    var gt_{q}_tx_active: 'gt_tx_{q} logic;\n"));
+        out.push_str(&format!("    var gt_{q}_tx_rst: 'gt_tx_{q} {reset_ty};\n"));
+        out.push_str(&format!(
+            "    assign gt_{q}_tx_rst = {inverted}gt_{q}_tx_active as {reset_ty};\n"
+        ));
+        for lane in &quad.lanes {
+            let b = &lane.bundle;
+            out.push_str(&format!("    var gt_{b}_rx_clk: 'gt_rx_{b} clock;\n"));
+            out.push_str(&format!("    var gt_{b}_rx_active: 'gt_rx_{b} logic;\n"));
+            out.push_str(&format!("    var gt_{b}_rx_rst: 'gt_rx_{b} {reset_ty};\n"));
+            out.push_str(&format!(
+                "    assign gt_{b}_rx_rst = {inverted}gt_{b}_rx_active as {reset_ty};\n"
+            ));
+        }
+    }
+
+    let clocks = &board.clocks;
+    let owned: Vec<&crate::clock::GtClock> = clocks
+        .gt
+        .iter()
+        .filter(|clock| clocks.resets.iter().any(|(_, owner)| *owner == clock.ident))
+        .collect();
+    if !owned.is_empty() {
+        out.push_str(
+            "\n    // The DUT may run: the harness is out of reset, and the host does not\n",
+        );
+        out.push_str("    // hold `dut_reset`. Each DUT reset in a GT clock follows it.\n");
+        out.push_str(&format!("    var gt_dut_run: '{w} logic;\n"));
+        out.push_str(&format!(
+            "    always_ff (clk_{w}, rst_{w}) {{\n        if_reset {{\n            gt_dut_run = 0;\n        }} else {{\n            gt_dut_run = ~dut_rst_req;\n        }}\n    }}\n"
+        ));
+    }
+    for clock in owned {
+        let ident = &clock.ident;
+        let (gclk, grst) = gt_clock_and_reset(plan, clock);
+        let domain = gt_domain(plan, &clock.bundle, clock.side);
+        out.push_str(&format!("    var {ident}_run: {domain} logic;\n"));
+        out.push_str(&format!("    var drst_{ident}: {domain} {reset_ty};\n"));
+        out.push_str(&sync_inst(
+            &format!("u_{ident}_rst_sync"),
+            1,
+            &gclk,
+            &grst,
+            "gt_dut_run",
+            &format!("{ident}_run"),
+        ));
+        out.push_str(&format!(
+            "    assign drst_{ident} = {inverted}{ident}_run as {reset_ty};\n"
+        ));
+    }
+    out.push('\n');
+    out
+}
+
+/// The bank of a `gt` bundle's quad.
+fn gt_bank<'a>(plan: &'a Plan, bundle: &str) -> &'a str {
+    plan.board()
+        .gts
+        .iter()
+        .find(|quad| quad.lanes.iter().any(|lane| lane.bundle == bundle))
+        .map(|quad| quad.bank.as_str())
+        .expect("gt::resolve plans every `gt` bundle")
+}
+
+/// The domain of a GT clock in `hns_top`: the quad's for transmit, the lane's
+/// for receive.
+fn gt_domain(plan: &Plan, bundle: &str, side: crate::clock::GtSide) -> String {
+    match side {
+        crate::clock::GtSide::Tx => format!("'gt_tx_{}", gt_bank(plan, bundle)),
+        crate::clock::GtSide::Rx => format!("'gt_rx_{bundle}"),
+    }
+}
+
+/// The clock and the "not running yet" reset of a GT clock in `hns_top`.
+fn gt_clock_and_reset(plan: &Plan, clock: &crate::clock::GtClock) -> (String, String) {
+    let b = &clock.bundle;
+    match clock.side {
+        crate::clock::GtSide::Tx => {
+            let q = gt_bank(plan, b);
+            (format!("gt_{q}_tx_clk"), format!("gt_{q}_tx_rst"))
+        }
+        crate::clock::GtSide::Rx => (format!("gt_{b}_rx_clk"), format!("gt_{b}_rx_rst")),
+    }
+}
+
+/// The 10GBASE-R PCS of one lane in `hns_top`, between the DUT's XGMII
+/// (`xg_<bundle>_*`) and the GT, and the count of its bad blocks. It runs in
+/// reset only while the GT's clock does not, so `dut_reset` keeps the lock.
+fn pcs_instances(quad: &crate::gt::QuadPlan, lane: &crate::gt::LanePlan, w: &str) -> String {
+    let q = &quad.bank;
+    let b = &lane.bundle;
+    // The error-rate window is 125 us of the receive clock.
+    let ber_cycles = (125.0 * quad.user_clock_mhz()).round() as u64;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "    inst u_gt_{b}_pcs_tx: hns::pcs_tx (\n        i_clk  : gt_{q}_tx_clk,\n        i_rst  : gt_{q}_tx_rst,\n        i_txd  : xg_{b}_txd,\n        i_txc  : xg_{b}_txc,\n        o_ready: xg_{b}_tx_ready,\n        o_data : gt_{b}_tx_data,\n    );\n"
+    ));
+    out.push_str(&format!(
+        "    inst u_gt_{b}_pcs_rx: hns::pcs_rx #(\n        BER_CYCLES: {ber_cycles},\n    ) (\n        i_clk   : gt_{b}_rx_clk,\n        i_rst   : gt_{b}_rx_rst,\n        i_data  : gt_{b}_rx_data,\n        o_rxd   : xg_{b}_rxd,\n        o_rxc   : xg_{b}_rxc,\n        o_valid : xg_{b}_rx_valid,\n        o_lock  : gt_{b}_lock,\n        o_hi_ber: gt_{b}_hi_ber,\n        o_err   : gt_{b}_pcs_err,\n    );\n"
+    ));
+    out.push_str(&format!(
+        "    inst u_gt_{b}_pcs_count: hns::gray_count (\n        i_clk  : gt_{b}_rx_clk,\n        i_clear: gt_{b}_rx_ctl[4],\n        i_inc  : gt_{b}_pcs_err,\n        o_gray : gt_{b}_pcs_gray,\n    );\n"
+    ));
+    out.push_str(&sync_inst(
+        &format!("u_gt_{b}_pcs_sync"),
+        32,
+        &format!("clk_{w}"),
+        &format!("rst_{w}"),
+        &format!("gt_{b}_pcs_gray"),
+        &format!("gt_{b}_pcs_sync"),
+    ));
+    out.push_str(&format!(
+        "    inst u_gt_{b}_pcs_bin: $std::gray_decoder #(\n        WIDTH: 32,\n    ) (\n        i_gray: gt_{b}_pcs_sync,\n        o_bin : t_{b}_pcs_err,\n    );\n"
+    ));
+    out
+}
+
+/// The GTs in `hns_top`: per quad the wrapper (`gt_wrap`) and a count of its
+/// reference clock, per lane the crossings between the CSR and the GT's
+/// clocks. Comes after `core_body`, which declares the `t_` wires.
+///
+/// Every crossing is a `$std::synchronizer_basic` (`sync_instances` bounds
+/// it). Control bits change only when the host writes them, and a count
+/// crosses in Gray code, so per-bit synchronizers are enough.
+fn gt_top_body(plan: &Plan, w: &str) -> String {
+    let mut out = String::new();
+    let Some(board) = &plan.board else {
+        return out;
+    };
+    let c = crate::regmap::GT_CONTROL_LOOPBACK;
+    let loopback = format!("[{}:{}]", c.0 + c.1 - 1, c.0);
+    let c = crate::regmap::GT_CONTROL_PRBS;
+    let prbs = format!("[{}:{}]", c.0 + c.1 - 1, c.0);
+    let inhibit = crate::regmap::GT_CONTROL_TX_INHIBIT;
+    let clear = crate::regmap::GT_CONTROL_PRBS_CLEAR;
+    let hold = crate::regmap::GT_CONTROL_RESET;
+    for quad in &board.gts {
+        let q = &quad.bank;
+        out.push_str(&format!(
+            "\n    // GT quad {q}: the IP and its clocks are in `{}.v`.\n",
+            quad.wrap_name()
+        ));
+        out.push_str(&format!("    var gt_{q}_refclk: 'gt_ref_{q} clock;\n"));
+        // The IP hands its reset's done flags out in the user clocks, not in
+        // the free-running one: TX in the quad's, RX in the first lane's.
+        let first = &quad.lanes[0].bundle;
+        out.push_str(&format!("    var gt_{q}_tx_done: 'gt_tx_{q} logic;\n"));
+        out.push_str(&format!("    var gt_{q}_rx_done: 'gt_rx_{first} logic;\n"));
+        out.push_str(&format!("    var gt_{q}_done: '{w} logic<2>;\n"));
+        out.push_str(&format!("    var gt_{q}_reset: '{w} logic;\n"));
+        out.push_str(&format!(
+            "    var gt_{q}_refclk_gray: 'gt_ref_{q} logic<32>;\n"
+        ));
+        out.push_str(&format!("    var gt_{q}_refclk_sync: '{w} logic<32>;\n"));
+        out.push_str(&format!("    var gt_{q}_refclk_count: '{w} logic<32>;\n"));
+        for lane in &quad.lanes {
+            let b = &lane.bundle;
+            // Not in any clock: it goes through `u_gt_<b>_stat_sync`.
+            out.push_str(&format!("    var gt_{b}_power_good: 'gt_rx_{b} logic;\n"));
+            out.push_str(&format!("    var gt_{b}_tx_ctl: 'gt_tx_{q} logic<5>;\n"));
+            out.push_str(&format!("    var gt_{b}_rx_ctl: 'gt_rx_{b} logic<5>;\n"));
+            out.push_str(&format!("    var gt_{b}_prbs_err: 'gt_rx_{b} logic;\n"));
+            out.push_str(&format!("    var gt_{b}_prbs_locked: 'gt_rx_{b} logic;\n"));
+            out.push_str(&format!("    var gt_{b}_err_gray: 'gt_rx_{b} logic<32>;\n"));
+            out.push_str(&format!("    var gt_{b}_err_sync: '{w} logic<32>;\n"));
+            out.push_str(&format!("    var gt_{b}_stat: '{w} logic<5>;\n"));
+            out.push_str(&format!("    var gt_{b}_tx_data: 'gt_tx_{q} logic<64>;\n"));
+            out.push_str(&format!("    var gt_{b}_rx_data: 'gt_rx_{b} logic<64>;\n"));
+            if lane.pcs {
+                out.push_str(&format!("    var gt_{b}_lock: 'gt_rx_{b} logic;\n"));
+                out.push_str(&format!("    var gt_{b}_hi_ber: 'gt_rx_{b} logic;\n"));
+                out.push_str(&format!("    var gt_{b}_pcs_err: 'gt_rx_{b} logic;\n"));
+                out.push_str(&format!("    var gt_{b}_pcs_gray: 'gt_rx_{b} logic<32>;\n"));
+                out.push_str(&format!("    var gt_{b}_pcs_sync: '{w} logic<32>;\n"));
+            }
+        }
+
+        // Held in reset with the harness, and while the host asks for it on
+        // any lane of the quad: the IP has one reset.
+        let holds = quad
+            .lanes
+            .iter()
+            .map(|l| format!("t_{}_control[{hold}]", l.bundle))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        out.push_str(&format!(
+            "    always_ff (clk_{w}, rst_{w}) {{\n        if_reset {{\n            gt_{q}_reset = 1;\n        }} else {{\n            gt_{q}_reset = {holds};\n        }}\n    }}\n"
+        ));
+        out.push_str("    unsafe (cdc) {\n");
+        out.push_str(&format!(
+            "        inst u_gt_{q}: $sv::{} (\n",
+            quad.wrap_name()
+        ));
+        out.push_str(&format!("            refclk_p   : i_gt_{q}_refclk_p,\n"));
+        out.push_str(&format!("            refclk_n   : i_gt_{q}_refclk_n,\n"));
+        out.push_str(&format!("            freerun_clk: clk_{w},\n"));
+        out.push_str(&format!("            reset_all  : gt_{q}_reset,\n"));
+        out.push_str(&format!("            refclk     : gt_{q}_refclk,\n"));
+        out.push_str(&format!("            tx_clk     : gt_{q}_tx_clk,\n"));
+        out.push_str(&format!("            tx_active  : gt_{q}_tx_active,\n"));
+        out.push_str(&format!("            tx_done    : gt_{q}_tx_done,\n"));
+        out.push_str(&format!("            rx_done    : gt_{q}_rx_done,\n"));
+        for lane in &quad.lanes {
+            let b = &lane.bundle;
+            for (port, signal) in [
+                ("rx_p", format!("i_gt_{b}_rx_p")),
+                ("rx_n", format!("i_gt_{b}_rx_n")),
+                ("tx_p", format!("o_gt_{b}_tx_p")),
+                ("tx_n", format!("o_gt_{b}_tx_n")),
+                ("rx_clk", format!("gt_{b}_rx_clk")),
+                ("rx_active", format!("gt_{b}_rx_active")),
+                ("power_good", format!("gt_{b}_power_good")),
+                ("loopback", format!("t_{b}_control{loopback}")),
+                ("tx_inhibit", format!("gt_{b}_tx_ctl[4]")),
+                ("tx_prbs", format!("gt_{b}_tx_ctl[3:0]")),
+                ("rx_prbs", format!("gt_{b}_rx_ctl[3:0]")),
+                ("prbs_clear", format!("gt_{b}_rx_ctl[4]")),
+                ("prbs_err", format!("gt_{b}_prbs_err")),
+                ("prbs_locked", format!("gt_{b}_prbs_locked")),
+                ("tx_data", format!("gt_{b}_tx_data")),
+                ("rx_data", format!("gt_{b}_rx_data")),
+            ] {
+                out.push_str(&format!("            {b}_{port}: {signal},\n"));
+            }
+        }
+        out.push_str("        );\n    }\n");
+
+        out.push_str(&sync_inst(
+            &format!("u_gt_{q}_done_sync"),
+            2,
+            &format!("clk_{w}"),
+            &format!("rst_{w}"),
+            &format!("{{gt_{q}_rx_done, gt_{q}_tx_done}}"),
+            &format!("gt_{q}_done"),
+        ));
+
+        // The reference clock, counted in its own clock. The host takes the
+        // frequency from two reads a known time apart.
+        out.push_str(&format!(
+            "    inst u_gt_{q}_refclk_count: hns::gray_count #(\n        SATURATE: 0,\n    ) (\n        i_clk  : gt_{q}_refclk,\n        i_clear: 0,\n        i_inc  : 1,\n        o_gray : gt_{q}_refclk_gray,\n    );\n"
+        ));
+        out.push_str(&sync_inst(
+            &format!("u_gt_{q}_refclk_sync"),
+            32,
+            &format!("clk_{w}"),
+            &format!("rst_{w}"),
+            &format!("gt_{q}_refclk_gray"),
+            &format!("gt_{q}_refclk_sync"),
+        ));
+        out.push_str(&format!(
+            "    inst u_gt_{q}_refclk_bin: $std::gray_decoder #(\n        WIDTH: 32,\n    ) (\n        i_gray: gt_{q}_refclk_sync,\n        o_bin : gt_{q}_refclk_count,\n    );\n"
+        ));
+
+        for lane in &quad.lanes {
+            let b = &lane.bundle;
+            out.push_str(&format!(
+                "\n    // {b}: lane {}, channel {}.\n",
+                lane.lane, lane.channel
+            ));
+            out.push_str(&sync_inst(
+                &format!("u_gt_{b}_txctl_sync"),
+                5,
+                &format!("gt_{q}_tx_clk"),
+                &format!("gt_{q}_tx_rst"),
+                &format!("{{t_{b}_control[{inhibit}], t_{b}_control{prbs}}}"),
+                &format!("gt_{b}_tx_ctl"),
+            ));
+            out.push_str(&sync_inst(
+                &format!("u_gt_{b}_rxctl_sync"),
+                5,
+                &format!("gt_{b}_rx_clk"),
+                &format!("gt_{b}_rx_rst"),
+                &format!("{{t_{b}_control[{clear}], t_{b}_control{prbs}}}"),
+                &format!("gt_{b}_rx_ctl"),
+            ));
+            out.push_str(&format!(
+                "    inst u_gt_{b}_err_count: hns::gray_count (\n        i_clk  : gt_{b}_rx_clk,\n        i_clear: gt_{b}_rx_ctl[4],\n        i_inc  : gt_{b}_prbs_err,\n        o_gray : gt_{b}_err_gray,\n    );\n"
+            ));
+            out.push_str(&sync_inst(
+                &format!("u_gt_{b}_err_sync"),
+                32,
+                &format!("clk_{w}"),
+                &format!("rst_{w}"),
+                &format!("gt_{b}_err_gray"),
+                &format!("gt_{b}_err_sync"),
+            ));
+            out.push_str(&format!(
+                "    inst u_gt_{b}_err_bin: $std::gray_decoder #(\n        WIDTH: 32,\n    ) (\n        i_gray: gt_{b}_err_sync,\n        o_bin : t_{b}_prbs_err,\n    );\n"
+            ));
+            let pcs_stat = if lane.pcs {
+                out.push_str(&pcs_instances(quad, lane, w));
+                format!("gt_{b}_hi_ber, gt_{b}_lock")
+            } else {
+                // No PCS: nothing to send, and the PRBS generator replaces
+                // the data while it runs.
+                out.push_str(&format!("    assign gt_{b}_tx_data = 0;\n"));
+                "2'b0".to_string()
+            };
+            out.push_str(&sync_inst(
+                &format!("u_gt_{b}_stat_sync"),
+                5,
+                &format!("clk_{w}"),
+                &format!("rst_{w}"),
+                &format!("{{{pcs_stat}, gt_{b}_power_good, gt_{b}_prbs_locked, gt_{b}_rx_active}}"),
+                &format!("gt_{b}_stat"),
+            ));
+            out.push_str(&format!(
+                "    assign t_{b}_status = {{1'b0, gt_{b}_stat, gt_{q}_done}};\n"
+            ));
+            out.push_str(&format!("    assign t_{b}_refclk = gt_{q}_refclk_count;\n"));
+        }
+    }
+    out
+}
+
+/// A `$std::synchronizer_basic` inside `unsafe (cdc)`.
+fn sync_inst(name: &str, width: usize, clk: &str, rst: &str, d: &str, q: &str) -> String {
+    format!(
+        "    unsafe (cdc) {{\n        inst {name}: $std::synchronizer_basic #(\n            WIDTH: {width},\n        ) (\n            i_clk: {clk},\n            i_rst: {rst},\n            i_d  : {d},\n            o_d  : {q},\n        );\n    }}\n"
+    )
 }
 
 /// The DUT-side wires of a transfer-level port, `(port, width)`.
@@ -6688,6 +7522,7 @@ fn xfer_adapter(
 fn connection(
     plan: &Plan,
     clocks: Option<&ClockPlan>,
+    in_top: bool,
     clk: &str,
     rst: &str,
     port: &crate::dut::Port,
@@ -6704,6 +7539,14 @@ fn connection(
         let Some(clocks) = clocks else {
             return clk.to_string();
         };
+        // A GT clock. `hns_sim` has no GT, and gives it the window's clock.
+        if let Some(gt) = clocks.gt.iter().find(|gt| gt.ports.contains(&port.name)) {
+            return if in_top {
+                gt_clock_and_reset(plan, gt).0
+            } else {
+                clk.to_string()
+            };
+        }
         let ident = clocks
             .outputs
             .iter()
@@ -6734,6 +7577,14 @@ fn connection(
             .find(|(name, _)| name == &port.name)
             .map(|(_, ident)| ident.as_str())
             .unwrap_or("c0");
+        if let Some(gt) = clocks.gt.iter().find(|gt| gt.ident == ident) {
+            return match (in_top, debug_module) {
+                (true, false) => format!("drst_{ident}"),
+                (true, true) => gt_clock_and_reset(plan, gt).1,
+                (false, false) => dut_reset_of(Some(clocks), rst),
+                (false, true) => rst.to_string(),
+            };
+        }
         return format!("{}_{ident}", if debug_module { "rst" } else { "drst" });
     }
 
@@ -6754,6 +7605,21 @@ fn connection(
             } => port.name.clone(),
             UnconnectedKind::Pin { .. } => format!("pin_{}", port.name),
         };
+    }
+
+    // The XGMII of a PCS bundle.
+    if let Some((bundle, role)) = plan.contracts.iter().find_map(|contract| {
+        (contract.contract == crate::manifest::Contract::Xgmii)
+            .then(|| {
+                contract
+                    .roles
+                    .iter()
+                    .find(|r| r.port == port.name)
+                    .map(|r| (&contract.bundle, r.role))
+            })
+            .flatten()
+    }) {
+        return format!("xg_{bundle}_{}", role.as_str());
     }
 
     // axi_mem AXI4: connect the interface instance, not single wires.
@@ -7157,7 +8023,7 @@ pub fn board_xdc(plan: &Plan) -> String {
 
     // Ports terminated by `[pin]`, one line per bit. The values come from
     // the target. Only the pin and its IOSTANDARD: the timing of a pin is the
-    // DUT's to state, with `[vivado] tcl`.
+    // DUT's to state, with `[vivado] xdc`.
     let pins = top_pins(plan);
     if !pins.is_empty() {
         out.push_str("# Ports the manifest sent to board pins ([pin]).\n");
@@ -7431,6 +8297,41 @@ pub fn sync_instances(plan: &Plan) -> Vec<(String, String, f64)> {
             1000.0 / f64::from(user_mhz),
         ));
     }
+    // The GTs (`gt_top_body`): counts and status to the window clock, the
+    // host's settings into the GT's clocks.
+    for quad in plan.board.iter().flat_map(|b| &b.gts) {
+        let q = &quad.bank;
+        let user_ns = 1000.0 / quad.user_clock_mhz();
+        out.push(std_sync(format!("u_gt_{q}_refclk_sync"), 1000.0 / host_mhz));
+        out.push(std_sync(format!("u_gt_{q}_done_sync"), 1000.0 / host_mhz));
+        for lane in &quad.lanes {
+            let b = &lane.bundle;
+            out.push(std_sync(format!("u_gt_{b}_err_sync"), 1000.0 / host_mhz));
+            out.push(std_sync(format!("u_gt_{b}_stat_sync"), 1000.0 / host_mhz));
+            out.push(std_sync(format!("u_gt_{b}_txctl_sync"), user_ns));
+            out.push(std_sync(format!("u_gt_{b}_rxctl_sync"), user_ns));
+            if lane.pcs {
+                out.push(std_sync(format!("u_gt_{b}_pcs_sync"), 1000.0 / host_mhz));
+            }
+        }
+    }
+    // The DUT resets released in GT clocks (`gt_top_decls`).
+    for gt in clocks
+        .gt
+        .iter()
+        .filter(|gt| clocks.resets.iter().any(|(_, owner)| *owner == gt.ident))
+    {
+        let quad = plan
+            .board()
+            .gts
+            .iter()
+            .find(|quad| quad.lanes.iter().any(|lane| lane.bundle == gt.bundle))
+            .expect("gt::resolve plans every `gt` bundle");
+        out.push(std_sync(
+            format!("u_{}_rst_sync", gt.ident),
+            1000.0 / quad.user_clock_mhz(),
+        ));
+    }
     out
 }
 
@@ -7609,6 +8510,9 @@ pub fn ip_tcl(plan: &Plan) -> String {
     if has_pcie(plan) {
         out.push_str("source pcie.tcl\n");
     }
+    if has_gt(plan) {
+        out.push_str("source gt.tcl\n");
+    }
     if is_ps7(plan) {
         out.push_str("source ps7.tcl\n");
     } else if !dram_pins(plan).is_empty() {
@@ -7655,6 +8559,12 @@ pub fn synth_tcl(plan: &Plan) -> String {
     out.push_str("# Borrowed Verilog, if any. It is not in the Veryl filelist because\n");
     out.push_str("# veryl build does not see it; the generator writes it next door.\n");
     out.push_str("foreach f [glob -nocomplain -directory ../vendor {*.v}] { read_verilog $f }\n\n");
+    if has_gt(plan) {
+        out.push_str(
+            "# The GT wrappers. The generator writes them; veryl build does not see them.\n",
+        );
+        out.push_str("foreach f [glob -nocomplain {hns_gt_*_wrap.v}] { read_verilog $f }\n\n");
+    }
 
     out.push_str("# RTL comes from the filelist veryl build writes. Never list files by hand.\n");
     out.push_str("set fh [open $filelist r]\n");
@@ -7666,13 +8576,23 @@ pub fn synth_tcl(plan: &Plan) -> String {
     if has_pcie(plan) {
         out.push_str("read_xdc pcie.xdc\n");
     }
+    if has_gt(plan) {
+        out.push_str("read_xdc gt.xdc\n");
+    }
     if dram_xdc(plan).is_some() {
         out.push_str("read_xdc dram.xdc\n");
     }
     out.push_str("# -unmanaged: harness.xdc is Tcl (it checks that the synchroniser cells\n");
     out.push_str("# exist before constraining them). Plain read_xdc drops control flow with\n");
     out.push_str("# CRITICAL WARNING Designutils 20-1307 and applies nothing.\n");
-    out.push_str("read_xdc -unmanaged harness.xdc\n\n");
+    out.push_str("read_xdc -unmanaged harness.xdc\n");
+    if !plan.loaded.vivado_xdc.is_empty() {
+        out.push_str("# The DUT's own constraints (`[vivado] xdc` in Harness.toml).\n");
+        for (name, _) in user_xdc(plan) {
+            out.push_str(&format!("read_xdc -unmanaged {name}\n"));
+        }
+    }
+    out.push('\n');
     out.push_str("# The directive of each step. `[vivado] tcl` in Harness.toml can set them.\n");
     for (var, _) in crate::manifest::DIRECTIVES {
         out.push_str(&format!("set {var:<18} Default\n"));
@@ -7722,6 +8642,29 @@ pub fn user_tcl(plan: &Plan) -> Option<String> {
     ));
     out.push_str(text);
     Some(out)
+}
+
+/// `hns/syn/user<N>.xdc`: the files `[vivado] xdc` names, copied in order and
+/// numbered from 1, so two files with one name do not collide. The marker
+/// lets `gen` rewrite them, and remove them when the key goes away.
+pub fn user_xdc(plan: &Plan) -> Vec<(String, String)> {
+    plan.loaded
+        .manifest
+        .vivado
+        .xdc
+        .iter()
+        .zip(&plan.loaded.vivado_xdc)
+        .enumerate()
+        .map(|(i, (from, text))| {
+            let mut out = header_tcl();
+            out.push_str(&format!(
+                "# Copied from {} (`[vivado] xdc` in Harness.toml)\n#\n",
+                from.display()
+            ));
+            out.push_str(text);
+            (format!("user{}.xdc", i + 1), out)
+        })
+        .collect()
 }
 
 /// `hns/syn/area.tcl`: the harness area next to the DUT.
@@ -8373,6 +9316,23 @@ fn count_note(bundle: &str, role: &str) -> Option<String> {
     Some(note)
 }
 
+/// The notes of a `gt` register. `hio gt` reads the bits for you.
+fn gt_note(role: &str) -> Option<&'static str> {
+    Some(match role {
+        "control" => {
+            "[2:0] loopback (0 off, 1 near-end PCS, 2 near-end PMA, 4 far-end PMA, 6 far-end PCS), [7:4] PRBS (0 off, 1 PRBS-7, 2 -9, 3 -15, 4 -23, 5 -31), 8 hold TX quiet, 9 clear the PRBS errors, 12 hold the quad's GTs in reset"
+        }
+        "status" => {
+            "0 TX out of reset, 1 RX out of reset (both for the whole quad), 2 RX clock runs, 3 PRBS locked, 4 power good"
+        }
+        "prbs_err" => "receive cycles with a PRBS error since the last clear; stops at 2^32 - 1",
+        "refclk" => {
+            "cycles of the quad's reference clock; wraps at 2^32. Two reads a known time apart give its frequency"
+        }
+        _ => return None,
+    })
+}
+
 /// The notes column. It is derived from `role`, so it cannot disagree with
 /// the map.
 fn register_notes(plan: &Plan, register: &crate::regmap::Register) -> String {
@@ -8405,6 +9365,17 @@ fn register_notes(plan: &Plan, register: &crate::regmap::Register) -> String {
         && let Some(note) = count_note(bundle, register.role.unwrap_or(""))
     {
         notes.push(note);
+        return notes.join("; ");
+    }
+    if plan
+        .loaded
+        .manifest
+        .bundle
+        .get(bundle)
+        .is_some_and(|b| b.backing == crate::manifest::Backing::Gt)
+        && let Some(note) = gt_note(register.role.unwrap_or(""))
+    {
+        notes.push(note.to_string());
         return notes.join("; ");
     }
     if register.name == crate::regmap::TIMEOUT_NAME {
@@ -8678,6 +9649,7 @@ mod tests {
             },
             outputs,
             resets: vec![("i_rst".to_string(), "c0".to_string())],
+            gt: Vec::new(),
         }
     }
 

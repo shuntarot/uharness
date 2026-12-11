@@ -1,0 +1,42 @@
+/// 66-bit blocks into 64-bit words for a GT without a gearbox of its own.
+///
+/// Each cycle it sends 64 bits. A block is 66, so it takes one block in 32
+/// cycles out of 33: `o_take` is low in the 33rd, when the bits held back
+/// make a whole word. The block on `i_block` must be ready whenever `o_take`
+/// is high. Bit 0 goes first on the wire, in both.
+pub module pcs_tx_gearbox (
+    i_clk: input clock,
+    i_rst: input reset,
+
+    i_block: input logic<66>,
+    /// `i_block` is taken in this cycle. Known from the start of the cycle.
+    o_take: output logic    ,
+    o_data: output logic<64>,
+) {
+    // Bits taken but not yet sent, from bit 0, and how many (0, 2, ..., 64).
+    var held: logic<64> ;
+    var fill: logic<7>  ;
+    var all : logic<128>;
+
+    assign o_take = fill != 64;
+
+    always_comb {
+        all = {64'h0, held} | (({62'h0, i_block}) << fill);
+    }
+
+    always_ff {
+        if_reset {
+            held   = 0;
+            fill   = 0;
+            o_data = 0;
+        } else if o_take {
+            o_data = all[63:0];
+            held   = all[127:64];
+            fill   = fill + 2;
+        } else {
+            o_data = held;
+            held   = 0;
+            fill   = 0;
+        }
+    }
+}

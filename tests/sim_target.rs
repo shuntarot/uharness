@@ -303,6 +303,35 @@ fn the_simulator_serves_the_window_over_tcp() {
         Err(Error::Resp { resp: 2, .. })
     ));
 
+    // Waiting on a register: a match ends at once, a mismatch at the timeout
+    // with the last value. Only the masked bits count.
+    let mut bus = hns_host::Bus::Net(link);
+    let rdata = offset("o_csr_rdata");
+    let waited = bus
+        .wait_for(rdata, 0xff, 0x5a, Duration::from_secs(5))
+        .unwrap();
+    assert!(waited.matched && waited.value == 0x5a, "{waited:?}");
+    let waited = bus
+        .wait_for(rdata, 0x0f, 0xfa, Duration::from_secs(5))
+        .unwrap();
+    assert!(waited.matched, "{waited:?}");
+    let waited = bus
+        .wait_for(rdata, 0xff, 0x5b, Duration::from_millis(50))
+        .unwrap();
+    assert!(!waited.matched && waited.value == 0x5a, "{waited:?}");
+    assert!(waited.elapsed >= Duration::from_millis(50), "{waited:?}");
+    // A counter split in two: the high word, then the low.
+    let split = bus
+        .read_split(offset("harness_magic"), offset("harness_map_hash"))
+        .unwrap();
+    assert_eq!(
+        split,
+        (regs["map_hash"].as_u64().unwrap() << 32) | regs["magic"].as_u64().unwrap()
+    );
+    let hns_host::Bus::Net(link) = bus else {
+        unreachable!("made from a link above")
+    };
+
     // hio connects once per command.
     drop(link);
     let link = Link::open(&hns).unwrap();

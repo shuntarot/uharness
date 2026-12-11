@@ -1,0 +1,213 @@
+/// MAC transmit: a frame stream (see `mac_pkg`) to 64-bit XGMII, for
+/// `pcs_tx`.
+///
+/// - Adds start, preamble and SFD. A frame always starts in lane 0.
+/// - Adds zero bytes up to 60 bytes, then the FCS, then T.
+/// - Keeps at least 12 idle bytes (T included) between frames.
+/// - The PCS takes o_txd and o_txc when i_ready is 1. Nothing moves when it is 0.
+/// - The input must not stop inside a frame. If it does, the frame ends with
+///   an error character, and the rest of the frame is dropped.
+pub module mac_tx (
+    i_clk: input clock,
+    i_rst: input reset,
+
+    // Frame stream input
+    i_tvalid: input  logic    ,
+    i_tdata : input  logic<64>,
+    i_tkeep : input  logic<8> ,
+    i_tlast : input  logic    ,
+    o_tready: output logic    ,
+
+    // XGMII output
+    o_txd  : output logic<64>,
+    o_txc  : output logic<8> ,
+    i_ready: input  logic    ,
+
+    // Events (one cycle)
+    o_ev_frame: output logic, // a frame was sent
+    o_ev_abort: output logic, // the input stopped inside a frame
+) {
+    import mac_pkg::*;
+
+    enum State: logic<2> {
+        Idle,
+        Data,
+        Fcs,
+        Abort,
+    }
+
+    var st  : State    ;
+    var cnt : logic<7> ; // frame bytes sent, stops at 64
+    var pad : logic    ; // input is done, send zero bytes
+    var crc : logic<32>;
+    var fcs : logic<32>; // FCS for the Fcs state
+    var sent: logic<3> ; // FCS bytes sent before the Fcs state
+    var ifg : logic<4> ; // idle bytes since T, stops at 15
+
+    // This beat of frame data
+    var nb  : logic<4> ; // input bytes
+    var din : logic<64>; // input bytes, other lanes 0
+    var k   : logic<4> ; // frame bytes in this beat (padding included)
+    var last: logic    ; // last frame bytes are in this beat
+    var topd: logic    ; // start padding after this beat
+    var crcn: logic<32>;
+    var fcsn: logic<32>;
+
+    always_comb {
+        nb  = 0;
+        din = 0;
+        if !pad {
+            nb = keep_bytes(i_tkeep);
+            for i in 0..8 {
+                if i_tkeep[i] {
+                    din[8 * i+:8] = i_tdata[8 * i+:8];
+                }
+            }
+        }
+        k    = 8;
+        last = 0;
+        topd = 0;
+        if pad || i_tlast {
+            if ({1'b0, cnt} + {4'b0, nb}) >= MIN_FRAME {
+                k    = nb;
+                last = 1;
+            } else if ({1'b0, cnt} + 8'd8) >= MIN_FRAME {
+                k    = (MIN_FRAME - cnt) as 4;
+                last = 1;
+            } else {
+                topd = 1;
+            }
+        }
+        crcn = crc_beat(crc, din, k);
+        fcsn = ~crcn;
+    }
+
+    // Next state and the next XGMII beat
+    var n_st  : State    ;
+    var n_cnt : logic<7> ;
+    var n_pad : logic    ;
+    var n_crc : logic<32>;
+    var n_fcs : logic<32>;
+    var n_sent: logic<3> ;
+    var n_ifg : logic<4> ;
+    var n_d   : logic<64>;
+    var n_c   : logic<8> ;
+    var ev_f  : logic    ;
+    var ev_a  : logic    ;
+    var p     : logic<4> ;
+
+    always_comb {
+        n_st   = st;
+        n_cnt  = cnt;
+        n_pad  = pad;
+        n_crc  = crc;
+        n_fcs  = fcs;
+        n_sent = sent;
+        n_ifg  = if ifg >: 7 ? 4'd15 : ifg + 8;
+        n_d    = IDLE_D;
+        n_c    = IDLE_C;
+        ev_f   = 0;
+        ev_a   = 0;
+        p      = 0;
+        case st {
+            State::Idle: {
+                if ifg >= IFG && i_tvalid {
+                    n_d   = PRE_D;
+                    n_c   = PRE_C;
+                    n_st  = State::Data;
+                    n_cnt = 0;
+                    n_pad = 0;
+                    n_crc = CRC_INIT;
+                }
+            }
+            State::Data: {
+                if !pad && !i_tvalid {
+                    // E in lane 0, T in lane 1
+                    n_d   = {IDLE_D[47:0], TERM, ERROR};
+                    n_st  = State::Abort;
+                    n_ifg = 7;
+                    ev_a  = 1;
+                } else {
+                    for i in 0..8 {
+                        if (i as 4) <: k {
+                            n_d[8 * i+:8] = din[8 * i+:8];
+                            n_c[i]        = 0;
+                        } else if last {
+                            p = (i as 4) - k;
+                            if p <: 4 {
+                                n_d[8 * i+:8] = fcsn[8 * p+:8];
+                                n_c[i]        = 0;
+                            } else if p == 4 {
+                                n_d[8 * i+:8] = TERM;
+                            }
+                        }
+                    }
+                    n_crc = crcn;
+                    n_cnt = if cnt >: 55 ? 7'd64 : cnt + 8;
+                    n_pad = pad || topd;
+                    if last {
+                        ev_f = 1;
+                        if k <= 3 {
+                            n_st  = State::Idle;
+                            n_ifg = 4 - k;
+                        } else {
+                            n_st   = State::Fcs;
+                            n_fcs  = fcsn;
+                            n_sent = (8 - k) as 3;
+                        }
+                    }
+                }
+            }
+            State::Fcs: {
+                for i in 0..8 {
+                    p = (i as 4) + {1'b0, sent};
+                    if p <: 4 {
+                        n_d[8 * i+:8] = fcs[8 * p+:8];
+                        n_c[i]        = 0;
+                    } else if p == 4 {
+                        n_d[8 * i+:8] = TERM;
+                    }
+                }
+                n_st  = State::Idle;
+                n_ifg = 4 + {1'b0, sent};
+            }
+            State::Abort: {
+                if i_tvalid && i_tlast {
+                    n_st = State::Idle;
+                }
+            }
+            default: {}
+        }
+    }
+
+    always_comb {
+        o_tready = i_ready && ((st == State::Data && !pad) || st == State::Abort);
+    }
+
+    assign o_ev_frame = i_ready && ev_f;
+    assign o_ev_abort = i_ready && ev_a;
+
+    always_ff {
+        if_reset {
+            st    = State::Idle;
+            cnt   = 0;
+            pad   = 0;
+            crc   = CRC_INIT;
+            fcs   = 0;
+            sent  = 0;
+            ifg   = 15;
+            o_txd = IDLE_D;
+            o_txc = IDLE_C;
+        } else if i_ready {
+            st    = n_st;
+            cnt   = n_cnt;
+            pad   = n_pad;
+            crc   = n_crc;
+            fcs   = n_fcs;
+            sent  = n_sent;
+            ifg   = n_ifg;
+            o_txd = n_d;
+            o_txc = n_c;
+        }
+    }
+}

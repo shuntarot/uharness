@@ -1,0 +1,54 @@
+/// The self-synchronizing scrambler of 10GBASE-R, 1 + x^39 + x^58, on 64 bits
+/// a cycle.
+///
+/// Bit 0 of `i_data` goes first on the wire. It scrambles the 64-bit payload
+/// of a block only; the 2-bit sync header bypasses it.
+///
+/// `DESCRAMBLE = 0` scrambles: each output bit is the input bit XOR the
+/// output bits 39 and 58 places before it. `DESCRAMBLE = 1` undoes that: each
+/// output bit is the input bit XOR the *input* bits 39 and 58 places before
+/// it. The descrambler therefore needs no seed: after 58 bits it is in step
+/// with any scrambler.
+pub module pcs_scrambler #(
+    param DESCRAMBLE: bit = 0,
+) (
+    i_clk: input clock,
+    i_rst: input reset,
+
+    /// Take `i_data` in this cycle. The history moves only then.
+    i_en  : input logic    ,
+    i_data: input logic<64>,
+    /// Combinational: the scrambled (or descrambled) `i_data`.
+    o_data: output logic<64>,
+) {
+    // The last 58 bits on the line, most recent at the top.
+    var line: logic<58> ;
+    var all : logic<122>;
+    var out : logic<64> ;
+
+    // `all` is the line history followed by this cycle's line bits: bit 58 + j
+    // is bit j of this cycle. The scrambler puts its own output there, so a
+    // bit depends on earlier bits of the same cycle; the descrambler puts its
+    // input there.
+    always_comb {
+        all[57:0] = line;
+        for j in 0..64 {
+            out[j] = i_data[j] ^ all[19 + j] ^ all[j];
+            if DESCRAMBLE {
+                all[58 + j] = i_data[j];
+            } else {
+                all[58 + j] = out[j];
+            }
+        }
+    }
+
+    always_ff {
+        if_reset {
+            line = 0;
+        } else if i_en {
+            line = all[121:64];
+        }
+    }
+
+    assign o_data = out;
+}

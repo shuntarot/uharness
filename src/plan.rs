@@ -92,6 +92,8 @@ pub struct Board {
     /// Also holds the window clock (`ClockPlan::window`).
     pub clocks: ClockPlan,
     pub feasibility: Feasibility,
+    /// The `gt` bundles, grouped by quad. Empty without one.
+    pub gts: Vec<crate::gt::QuadPlan>,
 }
 
 impl Plan {
@@ -438,24 +440,29 @@ pub fn build(
 
     // The clock plan and the feasibility checks need a target.
     let board = match target {
-        Some(target) => Some(Board {
-            clocks: clock::resolve(&dut, &loaded.manifest, &target, &bindings)?,
-            feasibility: {
-                let verdict = feasibility::check(
-                    &loaded.manifest,
-                    &contracts,
-                    &memories,
-                    &axi_mems,
-                    &target,
-                    transport,
-                )?;
-                feasibility::check_capacity(
-                    &target, &memories, &axi_mems, &host_mems, &fifos, &traces,
-                )?;
-                verdict
-            },
-            target,
-        }),
+        Some(target) => {
+            let clocks = clock::resolve(&dut, &loaded.manifest, &target, &bindings)?;
+            clock::check_gt_domains(&dut, &clocks, &contracts)?;
+            let feasibility = feasibility::check(
+                &loaded.manifest,
+                &contracts,
+                &memories,
+                &axi_mems,
+                &target,
+                transport,
+            )?;
+            feasibility::check_capacity(
+                &target, &memories, &axi_mems, &host_mems, &fifos, &traces,
+            )?;
+            let gts =
+                crate::gt::resolve(&loaded.manifest, &target, feasibility.transport == "pcie")?;
+            Some(Board {
+                clocks,
+                feasibility,
+                gts,
+                target,
+            })
+        }
         None => None,
     };
 

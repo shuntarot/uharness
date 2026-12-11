@@ -1,0 +1,369 @@
+/// MAC transmit and receive through an XGMII link model.
+///
+/// generator -> FIFO -> MAC TX -> link -> MAC RX -> checker
+///
+/// The link model can stop the PCS (1 cycle in 33, and random cycles),
+/// move frames to start in lane 4, and flip one bit.
+#[test(mac_carries_frames_through_stops_and_lanes)]
+module test_mac {
+    import mac_pkg::*;
+
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    // Test control
+    var g_start: logic    ;
+    var g_count: logic<16>;
+    var g_lmin : logic<14>;
+    var g_lmax : logic<14>;
+    var g_lstep: logic<14>;
+    var g_gap  : logic<8> ;
+    var c_clear: logic    ;
+    var stall  : logic    ; // random PCS stops
+    var shift  : logic    ; // move every other frame to lane 4
+    var inject : logic    ; // flip one bit in the first data beat
+    var busy   : logic    ;
+
+    // Generator to FIFO
+    var gv: logic    ;
+    var gd: logic<64>;
+    var gk: logic<8> ;
+    var gl: logic    ;
+
+    var f_empty: logic    ;
+    var f_full : logic    ;
+    var f_dout : logic<73>;
+    var f_pop  : logic    ;
+    var f_over : logic    ; // FIFO was full
+
+    inst u_gen: frame_gen (
+        i_clk     : clk                ,
+        i_rst     : rst                ,
+        i_start   : g_start            ,
+        i_count   : g_count            ,
+        i_dmac    : 48'h01_0000_0000_02,
+        i_smac    : 48'h00_0000_0000_02,
+        i_len_min : g_lmin             ,
+        i_len_max : g_lmax             ,
+        i_len_step: g_lstep            ,
+        i_gap     : g_gap              ,
+        i_bad     : 1'b0               ,
+        o_busy    : busy               ,
+        o_tvalid  : gv                 ,
+        o_tdata   : gd                 ,
+        o_tkeep   : gk                 ,
+        o_tlast   : gl                 ,
+        o_tuser   : _                  ,
+    );
+
+    inst u_fifo: $std::fifo #(
+        WIDTH: 73 ,
+        DEPTH: 512,
+    ) (
+        i_clk        : clk         ,
+        i_rst        : rst         ,
+        i_clear      : 1'b0        ,
+        o_empty      : f_empty     ,
+        o_almost_full: _           ,
+        o_full       : f_full      ,
+        o_word_count : _           ,
+        i_push       : gv          ,
+        i_data       : {gl, gk, gd},
+        i_pop        : f_pop       ,
+        o_data       : f_dout      ,
+    );
+
+    // MAC TX
+    var t_ready: logic    ;
+    var txd    : logic<64>;
+    var txc    : logic<8> ;
+    var tx_ev  : logic    ;
+    var tx_ab  : logic    ;
+
+    inst u_tx: mac_tx (
+        i_clk     : clk          ,
+        i_rst     : rst          ,
+        i_tvalid  : !f_empty     ,
+        i_tdata   : f_dout[63:0] ,
+        i_tkeep   : f_dout[71:64],
+        i_tlast   : f_dout[72]   ,
+        o_tready  : f_pop        ,
+        o_txd     : txd          ,
+        o_txc     : txc          ,
+        i_ready   : t_ready      ,
+        o_ev_frame: tx_ev        ,
+        o_ev_abort: tx_ab        ,
+    );
+
+    // ---- Link model ----
+    var injected: logic<32>;
+    var c33     : logic<6> ;
+    var lfsr    : logic<16>;
+    var wd      : logic<64>; // beat taken from TX
+    var wc      : logic<8> ;
+    var wv      : logic    ;
+    var hd      : logic<64>; // beat before wd
+    var hc      : logic<8> ;
+    var sh      : logic    ; // move by 4 lanes
+    var want    : logic    ; // change sh at the next idle
+    var rd      : logic<64>;
+    var rc      : logic<8> ;
+
+    assign t_ready = c33 != 32 && !(stall && lfsr[3:0] == 0);
+
+    always_ff (clk, rst) {
+        if_reset {
+            c33  = 0;
+            lfsr = 16'hace1;
+            wd   = IDLE_D;
+            wc   = IDLE_C;
+            wv   = 0;
+        } else {
+            c33  = if c33 == 32 ? 0 : c33 + 1;
+            lfsr = {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
+            wv   = t_ready;
+            if t_ready {
+                wd = txd;
+                wc = txc;
+                if inject && txc == 0 && injected == 0 {
+                    wd[16] = !txd[16];
+                }
+            }
+        }
+    }
+
+    // Bits flipped. Only the first data beat is changed.
+    always_ff (clk, rst) {
+        if_reset {
+            injected = 0;
+        } else if t_ready && inject && txc == 0 && injected == 0 {
+            injected = injected + 1;
+        }
+    }
+
+    let idle_w: logic = wc == IDLE_C && wd == IDLE_D;
+    let idle_h: logic = hc == IDLE_C && hd == IDLE_D;
+
+    always_ff (clk, rst) {
+        if_reset {
+            hd   = IDLE_D;
+            hc   = IDLE_C;
+            sh   = 0;
+            want = 0;
+        } else if wv {
+            hd = wd;
+            hc = wc;
+            if wc[0] && wd[7:0] == START {
+                want = shift;
+            }
+            if want && idle_w && idle_h {
+                sh   = !sh;
+                want = 0;
+            }
+        }
+    }
+
+    always_comb {
+        rd = wd;
+        rc = wc;
+        if sh {
+            rd = {wd[31:0], hd[63:32]};
+            rc = {wc[3:0], hc[7:4]};
+        }
+    }
+
+    // MAC RX
+    var ov : logic    ;
+    var od : logic<64>;
+    var ok : logic<8> ;
+    var ol : logic    ;
+    var ou : logic    ;
+    var rf : logic    ;
+    var rcr: logic    ;
+    var rer: logic    ;
+
+    inst u_rx: mac_rx (
+        i_clk     : clk,
+        i_rst     : rst,
+        i_rxd     : rd ,
+        i_rxc     : rc ,
+        i_valid   : wv ,
+        o_tvalid  : ov ,
+        o_tdata   : od ,
+        o_tkeep   : ok ,
+        o_tlast   : ol ,
+        o_tuser   : ou ,
+        o_ev_frame: rf ,
+        o_ev_crc  : rcr,
+        o_ev_err  : rer,
+    );
+
+    var c_frames: logic<32>;
+    var c_bytes : logic<32>;
+    var c_derr  : logic<32>;
+    var c_oerr  : logic<32>;
+    var c_len   : logic<14>;
+
+    inst u_chk: frame_check (
+        i_clk      : clk     ,
+        i_rst      : rst     ,
+        i_clear    : c_clear ,
+        i_stall    : 1'b0    ,
+        i_block    : 1'b0    ,
+        i_tvalid   : ov      ,
+        i_tdata    : od      ,
+        i_tkeep    : ok      ,
+        i_tlast    : ol      ,
+        i_tuser    : ou      ,
+        o_tready   : _       ,
+        o_frames   : c_frames,
+        o_bytes    : c_bytes ,
+        o_data_err : c_derr  ,
+        o_order_err: c_oerr  ,
+        o_last_dmac: _       ,
+        o_last_smac: _       ,
+        o_last_len : c_len   ,
+    );
+
+    // Counts from the MAC events and the RX output
+    var n_tx   : logic<32>;
+    var n_rx   : logic<32>;
+    var n_crc  : logic<32>;
+    var n_err  : logic<32>;
+    var n_abort: logic<32>;
+    var n_out  : logic<32>; // frames out of RX
+    var n_bad  : logic<32>; // frames out of RX with tuser
+    var n_len  : logic<14>; // length of the last frame out of RX
+    var cur_len: logic<14>;
+
+    always_ff (clk, rst) {
+        if_reset {
+            n_tx    = 0;
+            n_rx    = 0;
+            n_crc   = 0;
+            n_err   = 0;
+            n_abort = 0;
+            n_out   = 0;
+            n_bad   = 0;
+            n_len   = 0;
+            cur_len = 0;
+            f_over  = 0;
+        } else if c_clear {
+            n_tx    = 0;
+            n_rx    = 0;
+            n_crc   = 0;
+            n_err   = 0;
+            n_abort = 0;
+            n_out   = 0;
+            n_bad   = 0;
+        } else {
+            n_tx    = n_tx + {31'b0, tx_ev};
+            n_rx    = n_rx + {31'b0, rf};
+            n_crc   = n_crc + {31'b0, rcr};
+            n_err   = n_err + {31'b0, rer};
+            n_abort = n_abort + {31'b0, tx_ab};
+            if gv && f_full {
+                f_over = 1;
+            }
+            if ov {
+                cur_len = cur_len + {10'b0, keep_bytes(ok)};
+                if ol {
+                    n_out   = n_out + 1;
+                    n_bad   = n_bad + {31'b0, ou};
+                    n_len   = cur_len + {10'b0, keep_bytes(ok)};
+                    cur_len = 0;
+                }
+            }
+        }
+    }
+
+    function run (
+        count: input logic<16>,
+        lmin : input logic<14>,
+        lmax : input logic<14>,
+        lstep: input logic<14>,
+    ) {
+        c_clear = 1;
+        clk.next(1);
+        c_clear = 0;
+        g_count = count;
+        g_lmin  = lmin;
+        g_lmax  = lmax;
+        g_lstep = lstep;
+        g_start = 1;
+        clk.next(1);
+        g_start = 0;
+        clk.next(2);
+        for _i in 0..400000 {
+            if busy || !f_empty || n_out <: {16'b0, count} {
+                clk.next(1);
+            }
+        }
+        clk.next(20);
+    }
+
+    var crc: logic<32>;
+
+    initial {
+        g_start = 0;
+        g_count = 0;
+        g_lmin  = 60;
+        g_lmax  = 60;
+        g_lstep = 0;
+        g_gap   = 32; // the FIFO must not fill with random stops
+        c_clear = 0;
+        stall   = 0;
+        shift   = 0;
+        inject  = 0;
+
+        // CRC of "123456789" is 0xcbf43926.
+        crc = crc_beat(CRC_INIT, 64'h3837_3635_3433_3231, 8);
+        crc = crc_beat(crc, 64'h39, 1);
+        $assert(~crc == 32'hcbf4_3926, "crc check value");
+
+        rst.assert(clk);
+        clk.next(5);
+
+        // 1. All lengths from 60 to 1514, lane 0 only.
+        run(300, 60, 1514, 5);
+        $assert(c_frames == 300 && n_tx == 300 && n_rx == 300, "1: frame count");
+        $assert(c_derr == 0 && c_oerr == 0, "1: checker errors");
+        $assert(n_crc == 0 && n_err == 0 && n_bad == 0, "1: rx errors");
+
+        // 2. Random PCS stops, then every other frame in lane 4, then both.
+        stall = 1;
+        run(100, 61, 1514, 13);
+        $assert(c_frames == 100 && n_rx == 100 && c_derr == 0 && c_oerr == 0, "2a: random stops");
+        stall = 0;
+        shift = 1;
+        run(100, 61, 1514, 13);
+        $assert(c_frames == 100 && n_rx == 100 && c_derr == 0 && c_oerr == 0, "2b: lane 4");
+        stall = 1;
+        run(300, 61, 1514, 13);
+        $assert(c_frames == 300 && n_rx == 300, "2c: frame count");
+        $assert(c_derr == 0 && c_oerr == 0, "2c: checker errors");
+        $assert(n_crc == 0 && n_err == 0 && n_bad == 0, "2c: rx errors");
+
+        // 3. Jumbo frames, 9000 bytes.
+        run(5, 9000, 9000, 0);
+        $assert(c_frames == 5 && n_rx == 5 && c_derr == 0 && n_bad == 0, "3: jumbo");
+        $assert(c_len == 9000, "3: jumbo length");
+
+        // 4. One flipped bit: the FCS check finds it.
+        inject = 1;
+        run(20, 100, 300, 10);
+        inject = 0;
+        $assert(injected == 1, "4: one bit flipped");
+        $assert(n_crc == 1 && n_bad == 1 && c_derr == 1, "4: bad FCS found");
+        $assert(n_out == 20 && n_rx == 19, "4: other frames good");
+
+        // 5. Short frames get zero bytes up to 60.
+        run(5, 20, 20, 0);
+        $assert(n_out == 5 && n_bad == 0 && n_crc == 0, "5: padded frames are good");
+        $assert(n_len == 60, "5: padded length");
+
+        $assert(!f_over, "FIFO was full");
+        $assert(n_abort == 0, "TX aborted");
+        $finish();
+    }
+}

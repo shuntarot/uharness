@@ -1,0 +1,292 @@
+/// Ethernet frames through a 10GBASE-R lane, generated and checked in the
+/// FPGA.
+///
+/// frame_gen -> frame_fifo -> mac_tx -> (XGMII) -> harness PCS -> GT -> line
+/// line -> GT -> harness PCS -> (XGMII) -> mac_rx -> frame_fifo -> frame_check
+///
+/// The harness holds the PCS and the GT (`pcs = "10gbase-r"`), and gives this
+/// DUT XGMII in the GT's clocks. The generator and the checker run on the
+/// window clock, so their registers need no crossing; the frame FIFOs carry
+/// whole frames between the clocks.
+///
+/// With the lane in a loopback (`hio gt loopback near-pma`), every frame sent
+/// should come back: `o_frames` reaches the count, with no data or order
+/// errors. Through a switch, the frames go out but do not come back; the
+/// `o_tx_*` counts and the PCS status say whether the link carries them.
+module dut_top (
+    i_clk: input 'core clock,
+    i_rst: input 'core reset,
+
+    // --- generator (reg) ---
+    i_start   : input  'core logic    , // a rise sends i_count frames
+    i_count   : input  'core logic<16>,
+    i_dmac    : input  'core logic<48>,
+    i_smac    : input  'core logic<48>, // byte 5 is the source id (0..3)
+    i_len_min : input  'core logic<14>, // frame bytes, FCS not included
+    i_len_max : input  'core logic<14>,
+    i_len_step: input  'core logic<14>,
+    i_gap     : input  'core logic<8> , // idle cycles after each frame
+    o_busy    : output 'core logic    ,
+
+    // --- checker (reg) ---
+    i_clear    : input  'core logic    , // clears the checker's counts
+    o_frames   : output 'core logic<32>,
+    o_bytes    : output 'core logic<32>,
+    o_data_err : output 'core logic<32>,
+    o_order_err: output 'core logic<32>, // lost, repeated or out of order
+    o_last_len : output 'core logic<14>,
+
+    // --- counts from the other clocks (reg); they wrap, take differences ---
+    o_tx_dropped: output 'core logic<32>, // no room in the TX FIFO
+    o_tx_frames : output 'core logic<32>, // sent by mac_tx
+    o_tx_aborts : output 'core logic<32>, // the TX FIFO ran dry inside a frame
+    o_rx_frames : output 'core logic<32>, // good frames from mac_rx
+    o_rx_crc    : output 'core logic<32>, // bad FCS
+    o_rx_errors : output 'core logic<32>, // a control character in a frame, or too short
+    o_rx_dropped: output 'core logic<32>, // no room in the RX FIFO
+
+    // --- XGMII, in the GT clocks ---
+    i_tx_clk      : input  'tx clock    ,
+    i_tx_rst      : input  'tx reset    ,
+    o_eth_txd     : output 'tx logic<64>,
+    o_eth_txc     : output 'tx logic<8> ,
+    i_eth_tx_ready: input  'tx logic    ,
+
+    i_rx_clk      : input 'rx clock    ,
+    i_rx_rst      : input 'rx reset    ,
+    i_eth_rxd     : input 'rx logic<64>,
+    i_eth_rxc     : input 'rx logic<8> ,
+    i_eth_rx_valid: input 'rx logic    ,
+) {
+    // 2048 beats hold a 9000-byte frame: a FIFO passes a frame only once its
+    // last beat is in.
+    const DEPTH: u32 = 2048;
+
+    // ---- window clock: the generator ----
+    var start_q: 'core logic;
+
+    always_ff (i_clk, i_rst) {
+        if_reset {
+            start_q = 0;
+        } else {
+            start_q = i_start;
+        }
+    }
+
+    var gv: 'core logic    ;
+    var gd: 'core logic<64>;
+    var gk: 'core logic<8> ;
+    var gl: 'core logic    ;
+
+    inst u_gen: hns::frame_gen (
+        i_clk     : i_clk              ,
+        i_rst     : i_rst              ,
+        i_start   : i_start && !start_q,
+        i_count   : i_count            ,
+        i_dmac    : i_dmac             ,
+        i_smac    : i_smac             ,
+        i_len_min : i_len_min          ,
+        i_len_max : i_len_max          ,
+        i_len_step: i_len_step         ,
+        i_gap     : i_gap              ,
+        i_bad     : 1'b0               ,
+        o_busy    : o_busy             ,
+        o_tvalid  : gv                 ,
+        o_tdata   : gd                 ,
+        o_tkeep   : gk                 ,
+        o_tlast   : gl                 ,
+        o_tuser   : _                  ,
+    );
+
+    // ---- window clock to TX clock ----
+    var tx_full: 'core logic    ;
+    var tv     : 'tx   logic    ;
+    var td     : 'tx   logic<64>;
+    var tk     : 'tx   logic<8> ;
+    var tl     : 'tx   logic    ;
+    var tr     : 'tx   logic    ;
+
+    inst u_txq: hns::frame_fifo #(
+        DEPTH: DEPTH,
+    ) (
+        is_clk     : i_clk   ,
+        is_rst     : i_rst   ,
+        is_tvalid  : gv      ,
+        is_tdata   : gd      ,
+        is_tkeep   : gk      ,
+        is_tlast   : gl      ,
+        is_tuser   : 1'b0    ,
+        os_tready  : _       ,
+        os_ev_frame: _       ,
+        os_ev_bad  : _       ,
+        os_ev_full : tx_full ,
+        id_clk     : i_tx_clk,
+        id_rst     : i_tx_rst,
+        od_tvalid  : tv      ,
+        od_tdata   : td      ,
+        od_tkeep   : tk      ,
+        od_tlast   : tl      ,
+        id_tready  : tr      ,
+    );
+
+    // ---- TX clock: the MAC ----
+    var tx_sent : 'tx logic;
+    var tx_abort: 'tx logic;
+
+    inst u_mac_tx: hns::mac_tx (
+        i_clk     : i_tx_clk      ,
+        i_rst     : i_tx_rst      ,
+        i_tvalid  : tv            ,
+        i_tdata   : td            ,
+        i_tkeep   : tk            ,
+        i_tlast   : tl            ,
+        o_tready  : tr            ,
+        o_txd     : o_eth_txd     ,
+        o_txc     : o_eth_txc     ,
+        i_ready   : i_eth_tx_ready,
+        o_ev_frame: tx_sent       ,
+        o_ev_abort: tx_abort      ,
+    );
+
+    // ---- RX clock: the MAC ----
+    var rv     : 'rx logic    ;
+    var rd     : 'rx logic<64>;
+    var rk     : 'rx logic<8> ;
+    var rl     : 'rx logic    ;
+    var ru     : 'rx logic    ;
+    var rx_good: 'rx logic    ;
+    var rx_crc : 'rx logic    ;
+    var rx_err : 'rx logic    ;
+
+    inst u_mac_rx: hns::mac_rx (
+        i_clk     : i_rx_clk      ,
+        i_rst     : i_rx_rst      ,
+        i_rxd     : i_eth_rxd     ,
+        i_rxc     : i_eth_rxc     ,
+        i_valid   : i_eth_rx_valid,
+        o_tvalid  : rv            ,
+        o_tdata   : rd            ,
+        o_tkeep   : rk            ,
+        o_tlast   : rl            ,
+        o_tuser   : ru            ,
+        o_ev_frame: rx_good       ,
+        o_ev_crc  : rx_crc        ,
+        o_ev_err  : rx_err        ,
+    );
+
+    // ---- RX clock to window clock: bad frames dropped ----
+    var rx_full: 'rx   logic    ;
+    var ov     : 'core logic    ;
+    var od     : 'core logic<64>;
+    var ok     : 'core logic<8> ;
+    var ol     : 'core logic    ;
+    var cr     : 'core logic    ;
+
+    inst u_rxq: hns::frame_fifo #(
+        DEPTH: DEPTH,
+    ) (
+        is_clk     : i_rx_clk,
+        is_rst     : i_rx_rst,
+        is_tvalid  : rv      ,
+        is_tdata   : rd      ,
+        is_tkeep   : rk      ,
+        is_tlast   : rl      ,
+        is_tuser   : ru      ,
+        os_tready  : _       ,
+        os_ev_frame: _       ,
+        os_ev_bad  : _       ,
+        os_ev_full : rx_full ,
+        id_clk     : i_clk   ,
+        id_rst     : i_rst   ,
+        od_tvalid  : ov      ,
+        od_tdata   : od      ,
+        od_tkeep   : ok      ,
+        od_tlast   : ol      ,
+        id_tready  : cr      ,
+    );
+
+    // ---- window clock: the checker ----
+    inst u_chk: hns::frame_check (
+        i_clk      : i_clk      ,
+        i_rst      : i_rst      ,
+        i_clear    : i_clear    ,
+        i_stall    : 1'b0       ,
+        i_block    : 1'b0       ,
+        i_tvalid   : ov         ,
+        i_tdata    : od         ,
+        i_tkeep    : ok         ,
+        i_tlast    : ol         ,
+        i_tuser    : 1'b0       ,
+        o_tready   : cr         ,
+        o_frames   : o_frames   ,
+        o_bytes    : o_bytes    ,
+        o_data_err : o_data_err ,
+        o_order_err: o_order_err,
+        o_last_dmac: _          ,
+        o_last_smac: _          ,
+        o_last_len : o_last_len ,
+    );
+
+    // ---- counts ----
+    always_ff (i_clk, i_rst) {
+        if_reset {
+            o_tx_dropped = 0;
+        } else {
+            o_tx_dropped = o_tx_dropped + {31'b0, tx_full};
+        }
+    }
+
+    inst u_tx_frames: cross_count (
+        is_clk  : i_tx_clk   ,
+        is_rst  : i_tx_rst   ,
+        is_inc  : tx_sent    ,
+        id_clk  : i_clk      ,
+        id_rst  : i_rst      ,
+        od_count: o_tx_frames,
+    );
+
+    inst u_tx_aborts: cross_count (
+        is_clk  : i_tx_clk   ,
+        is_rst  : i_tx_rst   ,
+        is_inc  : tx_abort   ,
+        id_clk  : i_clk      ,
+        id_rst  : i_rst      ,
+        od_count: o_tx_aborts,
+    );
+
+    inst u_rx_frames: cross_count (
+        is_clk  : i_rx_clk   ,
+        is_rst  : i_rx_rst   ,
+        is_inc  : rx_good    ,
+        id_clk  : i_clk      ,
+        id_rst  : i_rst      ,
+        od_count: o_rx_frames,
+    );
+
+    inst u_rx_crc: cross_count (
+        is_clk  : i_rx_clk,
+        is_rst  : i_rx_rst,
+        is_inc  : rx_crc  ,
+        id_clk  : i_clk   ,
+        id_rst  : i_rst   ,
+        od_count: o_rx_crc,
+    );
+
+    inst u_rx_errors: cross_count (
+        is_clk  : i_rx_clk   ,
+        is_rst  : i_rx_rst   ,
+        is_inc  : rx_err     ,
+        id_clk  : i_clk      ,
+        id_rst  : i_rst      ,
+        od_count: o_rx_errors,
+    );
+
+    inst u_rx_dropped: cross_count (
+        is_clk  : i_rx_clk    ,
+        is_rst  : i_rx_rst    ,
+        is_inc  : rx_full     ,
+        id_clk  : i_clk       ,
+        id_rst  : i_rst       ,
+        od_count: o_rx_dropped,
+    );
+}

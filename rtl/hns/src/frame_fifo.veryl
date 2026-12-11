@@ -1,0 +1,274 @@
+/// A FIFO between two clocks that passes whole, good frames only.
+///
+/// Both sides carry a frame stream (see `mac_pkg`), WIDTH bits a beat with a
+/// tkeep bit per byte: 64 for the MAC parts, wider for a slower clock that
+/// has to keep up with the line. A frame becomes visible
+/// to the read side only after its last beat is in, so the read side never
+/// sees a frame stop halfway; `mac_tx` needs that. Three kinds of frame are
+/// dropped on the write side, each counted by an event:
+///
+/// - a frame with tuser on its last beat (bad FCS, or an error on the line),
+/// - with WAIT = 0, a frame that finds the FIFO full: a writer with no ready
+///   (`mac_rx`, `frame_gen`) cannot hold a beat, so there is nothing else to
+///   do with it,
+/// - a frame longer than DEPTH beats, which can never fit.
+///
+/// WAIT says what the writer is. With 0, a beat offered while the FIFO is
+/// full drops its frame, so a writer that keeps tvalid high while tready is
+/// low (an AXI stream) loses frames. With 1, a beat is taken only with
+/// `os_tready`, and a full FIFO only holds the writer back; it still drops a
+/// frame longer than DEPTH, taking its beats.
+///
+/// The pointers cross as in `std::async_fifo`, but the write pointer that
+/// crosses is the one after the last whole frame.
+///
+/// A reset of either side resets both, as `MERGE_RESET` does in
+/// `std::async_fifo`: each side keeps its own pointers, so a reset of one side
+/// alone would make the other side's pointer wrong. That happens when one
+/// clock is a GT's, which resets with the GT: the read side then sent stale
+/// entries again (seen on hardware). A side leaves reset in its own clock.
+pub module frame_fifo #(
+    param DEPTH : u32 = 512, /// Beats, a power of two
+    param STAGES: u32 = 2  , /// Synchronizer stages
+    param WIDTH : u32 = 64 , /// Data bits per beat, a multiple of 8
+    param WAIT  : bit = 0  , /// 1: the writer waits for os_tready
+) (
+    is_clk     : input  's clock           ,
+    is_rst     : input  's reset           ,
+    is_tvalid  : input  's logic           ,
+    is_tdata   : input  's logic<WIDTH>    ,
+    is_tkeep   : input  's logic<WIDTH / 8>,
+    is_tlast   : input  's logic           ,
+    is_tuser   : input  's logic           ,
+    os_tready  : output 's logic           ,
+    os_ev_frame: output 's logic           , /// A frame was kept
+    os_ev_bad  : output 's logic           , /// A frame with tuser was dropped
+    os_ev_full : output 's logic           , /// A frame was dropped for want of room
+
+    id_clk   : input  'd clock           ,
+    id_rst   : input  'd reset           ,
+    od_tvalid: output 'd logic           ,
+    od_tdata : output 'd logic<WIDTH>    ,
+    od_tkeep : output 'd logic<WIDTH / 8>,
+    od_tlast : output 'd logic           ,
+    id_tready: input  'd logic           ,
+) {
+    const PW: u32 = $clog2(DEPTH) + 1;
+    const AW: u32 = PW - 1;
+    const KW: u32 = WIDTH / 8;
+    // An entry: tlast, tkeep, tdata.
+    const EW: u32 = 1 + KW + WIDTH;
+
+    // ---- Reset: either side's reset resets both ----
+    var both_s: 's reset;
+    var both_d: 'd reset;
+    var run_s : 's logic;
+    var run_d : 'd logic;
+    var srst  : 's reset;
+    var drst  : 'd reset;
+
+    unsafe (cdc) {
+        always_comb {
+            if is_rst == reset_active || id_rst == reset_active {
+                both_s = reset_active;
+                both_d = reset_active;
+            } else {
+                both_s = reset_inactive;
+                both_d = reset_inactive;
+            }
+        }
+    }
+
+    inst u_srst_sync: $std::synchronizer_basic #(
+        WIDTH : 1     ,
+        STAGES: STAGES,
+    ) (
+        i_clk: is_clk,
+        i_rst: both_s,
+        i_d  : 1'b1  ,
+        o_d  : run_s ,
+    );
+
+    inst u_drst_sync: $std::synchronizer_basic #(
+        WIDTH : 1     ,
+        STAGES: STAGES,
+    ) (
+        i_clk: id_clk,
+        i_rst: both_d,
+        i_d  : 1'b1  ,
+        o_d  : run_d ,
+    );
+
+    always_comb {
+        if run_s {
+            srst = reset_inactive;
+        } else {
+            srst = reset_active;
+        }
+    }
+
+    always_comb {
+        if run_d {
+            drst = reset_inactive;
+        } else {
+            drst = reset_active;
+        }
+    }
+
+    // ---- Write side ----
+    var wp      : 's logic<PW>; // the next beat goes here
+    var cp      : 's logic<PW>; // after the last whole frame
+    var cp_gray : 's logic<PW>;
+    var cp_ff   : 's logic<PW>;
+    var rp_sgray: 's logic<PW>;
+    var rp_s    : 's logic<PW>;
+    var dropping: 's logic    ; // dropping the rest of a frame
+
+    let full: 's logic = (wp - rp_s) == DEPTH as PW;
+    // The frame in progress fills the FIFO alone: it can never fit.
+    let hopeless: 's logic = full && cp == rp_s;
+    let write   : 's logic = is_tvalid && !dropping && !full;
+    // A beat that meets a full FIFO drops its frame. A waiting writer is
+    // only held back, unless the frame can never fit.
+    let drop_full: 's logic = is_tvalid && !dropping && full && (WAIT == 0 || hopeless);
+
+    assign os_tready   = !full || dropping || hopeless;
+    assign os_ev_frame = write && is_tlast && !is_tuser;
+    assign os_ev_bad   = write && is_tlast && is_tuser;
+    assign os_ev_full  = drop_full;
+
+    always_ff (is_clk, srst) {
+        if_reset {
+            wp       = 0;
+            cp       = 0;
+            cp_ff    = 0;
+            dropping = 0;
+        } else {
+            cp_ff = cp_gray;
+            if is_tvalid {
+                if dropping {
+                    dropping = !is_tlast;
+                } else if drop_full {
+                    wp       = cp;
+                    dropping = !is_tlast;
+                } else if write {
+                    // Not written while full: a waiting writer holds the
+                    // beat until there is room.
+                    if is_tlast {
+                        if is_tuser {
+                            wp = cp;
+                        } else {
+                            wp = wp + 1;
+                            cp = wp + 1;
+                        }
+                    } else {
+                        wp = wp + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    var ram: 's logic<EW> [DEPTH];
+
+    always_ff (is_clk) {
+        if write {
+            ram[wp[AW - 1:0]] = {is_tlast, is_tkeep, is_tdata};
+        }
+    }
+
+    inst u_cp_gray: $std::gray_encoder #(
+        WIDTH: PW,
+    ) (
+        i_bin : cp     ,
+        o_gray: cp_gray,
+    );
+
+    inst u_rp_bin: $std::gray_decoder #(
+        WIDTH: PW,
+    ) (
+        i_gray: rp_sgray,
+        o_bin : rp_s    ,
+    );
+
+    // ---- Read side ----
+    var rp      : 'd logic<PW>;
+    var rp_next : 'd logic<PW>;
+    var rp_gray : 'd logic<PW>;
+    var rp_ff   : 'd logic<PW>;
+    var cp_dgray: 'd logic<PW>;
+    var cp_d    : 'd logic<PW>;
+    var empty   : 'd logic    ;
+    var q       : 'd logic<EW>;
+
+    let pop       : 'd logic = id_tready && !empty;
+    let empty_next: 'd logic = if pop ? cp_d == rp_next : cp_d == rp;
+
+    assign od_tvalid = !empty;
+    assign od_tdata  = q[WIDTH - 1:0];
+    assign od_tkeep  = q[WIDTH + KW - 1:WIDTH];
+    assign od_tlast  = q[EW - 1];
+
+    always_ff (id_clk, drst) {
+        if_reset {
+            rp      = 0;
+            rp_next = 1;
+            rp_ff   = 0;
+            empty   = 1;
+        } else {
+            rp_ff = rp_gray;
+            empty = empty_next;
+            if pop {
+                rp      = rp_next;
+                rp_next = rp_next + 1;
+            }
+        }
+    }
+
+    // The read pointer only reaches entries the write side has finished
+    // with, so they hold still while they are read.
+    unsafe (cdc) {
+        always_ff (id_clk) {
+            if empty && !empty_next {
+                q = ram[rp[AW - 1:0]];
+            } else if pop && !empty_next {
+                q = ram[rp_next[AW - 1:0]];
+            }
+        }
+    }
+
+    inst u_rp_gray: $std::gray_encoder #(
+        WIDTH: PW,
+    ) (
+        i_bin : rp     ,
+        o_gray: rp_gray,
+    );
+
+    inst u_cp_bin: $std::gray_decoder #(
+        WIDTH: PW,
+    ) (
+        i_gray: cp_dgray,
+        o_bin : cp_d    ,
+    );
+
+    // ---- Crossings ----
+    inst u_cp_sync: $std::synchronizer_basic #(
+        WIDTH : PW    ,
+        STAGES: STAGES,
+    ) (
+        i_clk: id_clk  ,
+        i_rst: drst    ,
+        i_d  : cp_ff   ,
+        o_d  : cp_dgray,
+    );
+
+    inst u_rp_sync: $std::synchronizer_basic #(
+        WIDTH : PW    ,
+        STAGES: STAGES,
+    ) (
+        i_clk: is_clk  ,
+        i_rst: srst    ,
+        i_d  : rp_ff   ,
+        o_d  : rp_sgray,
+    );
+}

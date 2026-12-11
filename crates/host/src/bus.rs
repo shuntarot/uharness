@@ -200,6 +200,65 @@ impl Bus {
         Ok(())
     }
 
+    /// Reads `addr` until the bits in `mask` equal `want`, or until `timeout`
+    /// has passed. Returns the last value read and whether it matched.
+    ///
+    /// The first 10 ms read back to back, so a short wait ends soon. After
+    /// that it rests 1 ms between reads, so a long wait does not keep a CPU
+    /// busy or crowd out other users of a shared link.
+    pub fn wait_for(
+        &mut self,
+        addr: u32,
+        mask: u32,
+        want: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Waited, Error> {
+        let started = std::time::Instant::now();
+        loop {
+            let value = self.read32(addr)?;
+            let elapsed = started.elapsed();
+            if value & mask == want & mask {
+                return Ok(Waited {
+                    value,
+                    matched: true,
+                    elapsed,
+                });
+            }
+            if elapsed >= timeout {
+                return Ok(Waited {
+                    value,
+                    matched: false,
+                    elapsed,
+                });
+            }
+            if elapsed > std::time::Duration::from_millis(10) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Reads a counter split over two words, which may be counting: the high
+    /// word, the low, then the high again, in one round trip, until the high
+    /// word holds still. `lo` and `hi` are separate, so a 48-bit counter or a
+    /// pair that is not side by side works too.
+    pub fn read_split(&mut self, lo: u32, hi: u32) -> Result<u64, Error> {
+        for _ in 0..4 {
+            let mut b = Batch::new();
+            let first = b.read(hi);
+            let low = b.read(lo);
+            let again = b.read(hi);
+            let got = self.run(&b)?;
+            if got[first] == got[again] {
+                return Ok((u64::from(got[first]) << 32) | u64::from(got[low]));
+            }
+        }
+        Err(Error::Refused(format!(
+            "the counter at {lo:#x} kept carrying into its high word at {hi:#x} while it was \
+             read, four times in a row. A counter that carries that often is not a counter \
+             split in two: check the two addresses."
+        )))
+    }
+
     /// The magic and the map hash the window answers with.
     pub fn identity(&mut self, map: &RegisterMap) -> Result<(u32, u32), Error> {
         let mut b = Batch::new();
@@ -229,6 +288,16 @@ impl Bus {
             }
         }
     }
+}
+
+/// What `Bus::wait_for` saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waited {
+    /// The last value read.
+    pub value: u32,
+    /// Whether it matched; `false` when the time ran out.
+    pub matched: bool,
+    pub elapsed: std::time::Duration,
 }
 
 /// The update gap a JTAG window needs at `tck_hz`, from its clock in the map.

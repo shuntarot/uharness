@@ -1,0 +1,202 @@
+/// `hns::pcs_tx` into `hns::pcs_rx` over a line that starts 37 bits into the
+/// stream, so the receiver has to find where blocks start.
+///
+/// The transmitter takes a word 32 cycles in 33. The receiver locks, and then
+/// every word comes back in order: frames of a start, ten data words and a
+/// terminate, with idles between, each numbered so a lost or repeated word
+/// shows. One flipped bit later costs one bad block and not the lock. A dead
+/// line loses the lock but does not raise the high error rate, which is only
+/// watched while locked; the lock comes back when the line does. Sparse
+/// errors keep the lock and raise the high error rate, which clears after a
+/// clean window.
+#[test(pcs_loopback_locks_and_carries_frames)]
+module test_pcs_loopback {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    const OFFSET: u32 = 37;
+    const WINDOW: u32 = 400;
+
+    var txd  : logic<64>;
+    var txc  : logic<8> ;
+    var ready: logic    ;
+    var tx   : logic<64>;
+    var prev : logic<64>;
+    var line : logic<64>;
+    var flip : logic<64>;
+    var dead : logic    ;
+    var rxd  : logic<64>;
+    var rxc  : logic<8> ;
+    var valid: logic    ;
+    var lock : logic    ;
+    var hiber: logic    ;
+    var err  : logic    ;
+
+    inst u_tx: pcs_tx (
+        i_clk  : clk  ,
+        i_rst  : rst  ,
+        i_txd  : txd  ,
+        i_txc  : txc  ,
+        o_ready: ready,
+        o_data : tx   ,
+    );
+
+    inst u_rx: pcs_rx #(
+        BER_CYCLES: WINDOW,
+    ) (
+        i_clk   : clk  ,
+        i_rst   : rst  ,
+        i_data  : line ,
+        o_rxd   : rxd  ,
+        o_rxc   : rxc  ,
+        o_valid : valid,
+        o_lock  : lock ,
+        o_hi_ber: hiber,
+        o_err   : err  ,
+    );
+
+    // The line: the stream from bit OFFSET on, with bits flipped as asked.
+    var both: logic<128>;
+    always_ff (clk) {
+        prev = tx;
+    }
+    always_comb {
+        both = {tx, prev} >> OFFSET;
+    }
+    assign line = if dead ? 64'h0 : both[63:0] ^ flip;
+
+    // Word n of the stream: a 16-word period of start, data 1..10,
+    // terminate in lane 3, four idles. `f` numbers the frame.
+    function word (
+        n: input logic<32>,
+    ) -> logic<72> {
+        var f: logic<32>;
+        var w: logic<4> ;
+        f = n >> 4;
+        w = n[3:0];
+        if w == 0 {
+            return {8'h01, f, 24'h12_3456, 8'hfb};
+        } else if w <: 11 {
+            return {8'h00, f, 28'h0, w};
+        } else if w == 11 {
+            return {8'hf8, 32'h0707_0707, 8'hfd, f[23:0]};
+        } else {
+            return {8'hff, 64'h0707_0707_0707_0707};
+        }
+    }
+
+    // The transmitter's word count, and the receiver's: the receiver starts
+    // counting at the first start it sees while locked.
+    var sent : logic<32>;
+    var got  : logic<32>;
+    var align: logic    ;
+    var miss : logic<32>;
+    var errs : logic<32>;
+    var gaps : logic<32>;
+    var want : logic<72>;
+    var next : logic<72>;
+
+    always_comb {
+        next = word(sent);
+        txc  = next[71:64];
+        txd  = next[63:0];
+        want = word(got);
+    }
+
+    always_ff (clk, rst) {
+        if_reset {
+            sent  = 0;
+            got   = 0;
+            align = 0;
+            miss  = 0;
+            errs  = 0;
+            gaps  = 0;
+        } else {
+            if ready {
+                sent = sent + 1;
+            } else {
+                gaps = gaps + 1;
+            }
+            if err {
+                errs = errs + 1;
+            }
+            if valid && lock && !hiber {
+                if !align {
+                    if rxc == 8'h01 && rxd[7:0] == 8'hfb {
+                        align = 1;
+                        got   = (rxd[63:32] << 4) + 1;
+                    }
+                } else {
+                    if {rxc, rxd} != want {
+                        miss = miss + 1;
+                    }
+                    got = got + 1;
+                }
+            }
+        }
+    }
+
+    var mark: logic<32>;
+
+    initial {
+        flip = 0;
+        dead = 0;
+        rst.assert(4);
+
+        // 33 cycles hold 32 words: the gearbox pauses once per 33.
+        clk.next(33 * 10);
+        $assert(gaps >= 9 && gaps <= 10, "one pause in 33 cycles");
+        mark = gaps;
+        clk.next(33 * 30);
+        $assert(gaps - mark == 30, "one pause in 33 cycles, every time");
+
+        // Locked well within this; then thousands of words come back.
+        clk.next(3000);
+        $assert(lock, "blocks lock");
+        $assert(!hiber, "no high error rate");
+        $assert(align, "a start was found");
+        clk.next(5000);
+        $assert(got >: 4000, "words come back");
+        $assert(miss == 0, "every word comes back in order");
+        $assert(errs == 0, "no bad blocks");
+
+        // One flipped bit. The descrambler spreads it to the bits 39 and 58
+        // later, so it spoils one word or two, and never the lock.
+        mark = miss;
+        flip = 64'h0000_0000_0010_0000;
+        clk.next(1);
+        flip = 0;
+        clk.next(200);
+        $assert(lock, "one bad bit does not lose the lock");
+        $assert(miss - mark >= 1 && miss - mark <= 2, "one bad bit spoils one word or two");
+        $assert(errs <= 1, "and at most one bad block");
+
+        // A dead line: the lock goes. The error-rate monitor waits for the
+        // lock, so the high error rate stays low.
+        dead = 1;
+        clk.next(300);
+        $assert(!lock, "a dead line loses the lock");
+        $assert(!hiber, "the monitor waits for the lock");
+
+        // The line comes back: locked again, and still no high error rate.
+        dead = 0;
+        clk.next(3000);
+        $assert(lock, "the lock comes back");
+        $assert(!hiber, "no high error rate after the lock");
+
+        // Sparse errors: a bit flipped at two places in every word hits a
+        // sync header twice in 33 words. Too few to lose the lock, enough for
+        // 16 in a window.
+        flip = 64'h0000_0001_0000_0001;
+        clk.next(2 * WINDOW);
+        $assert(lock, "sparse errors keep the lock");
+        $assert(hiber, "sparse errors raise the high error rate");
+
+        // After a clean window the high error rate clears.
+        flip = 0;
+        clk.next(2 * WINDOW + 10);
+        $assert(lock, "still locked");
+        $assert(!hiber, "the high error rate clears");
+        $finish();
+    }
+}

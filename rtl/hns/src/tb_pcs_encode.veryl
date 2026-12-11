@@ -1,0 +1,138 @@
+/// `hns::pcs_encode` makes the blocks of IEEE 802.3 Clause 49 for idle, start
+/// and terminate words, and `hns::pcs_decode` gets back every word that a
+/// block type carries. A word no block can carry becomes an error block,
+/// which decodes to errors in every lane. A block with a bad sync header is
+/// flagged.
+#[test(pcs_encode_round_trips)]
+module test_pcs_encode {
+    inst clk: $tb::clock_gen;
+
+    var txd : logic<64>;
+    var txc : logic<8> ;
+    var blk : logic<66>;
+    var rxd : logic<64>;
+    var rxc : logic<8> ;
+    var err : logic    ;
+    var raw : logic<66>;
+    var rawd: logic<64>;
+    var rawc: logic<8> ;
+    var rawe: logic    ;
+
+    inst u_enc: pcs_encode (
+        i_txd  : txd,
+        i_txc  : txc,
+        o_block: blk,
+    );
+
+    inst u_dec: pcs_decode (
+        i_block: blk,
+        o_rxd  : rxd,
+        o_rxc  : rxc,
+        o_err  : err,
+    );
+
+    inst u_raw: pcs_decode (
+        i_block: raw ,
+        o_rxd  : rawd,
+        o_rxc  : rawc,
+        o_err  : rawe,
+    );
+
+    const N: u32 = 22;
+
+    var words: logic<64> [N];
+    var ctls : logic<8>  [N];
+    var bad  : logic<32>    ;
+
+    const D : logic<64> = 64'h8877_6655_4433_2211;
+    const ID: logic<64> = 64'h0707_0707_0707_0707;
+
+    initial {
+        // Data, idle, low-power idle, errors.
+        words[0] = D;
+        ctls[0]  = 8'h00;
+        words[1] = ID;
+        ctls[1]  = 8'hff;
+        words[2] = 64'h0606_0606_0606_0606;
+        ctls[2]  = 8'hff;
+        words[3] = 64'hfefe_fefe_fefe_fefe;
+        ctls[3]  = 8'hff;
+        // Start in lane 0, and in lane 4 after idles.
+        words[4] = {D[63:8], 8'hfb};
+        ctls[4]  = 8'h01;
+        words[5] = {D[63:40], 8'hfb, 32'h0707_0707};
+        ctls[5]  = 8'h1f;
+        // Ordered sets: with a start, twice, with idles after, after idles.
+        words[6] = {D[63:40], 8'hfb, D[31:8], 8'h9c};
+        ctls[6]  = 8'h11;
+        words[7] = {D[63:40], 8'h5c, D[31:8], 8'h9c};
+        ctls[7]  = 8'h11;
+        words[8] = {32'h0707_0707, D[31:8], 8'h9c};
+        ctls[8]  = 8'hf1;
+        words[9] = {D[63:40], 8'h9c, 32'h0707_0707};
+        ctls[9]  = 8'h1f;
+        // A terminate in each lane, data before it, idles after it.
+        for k in 0..8 {
+            words[10 + k] = (D & ~(64'hffff_ffff_ffff_ffff << (8 * k))) | (64'hfd << (8 * k))
+                | (ID & (64'hffff_ffff_ffff_ff00 << (8 * k)));
+            ctls[10 + k]  = (8'hff << k) as 8;
+        }
+        // Reserved control characters, and a terminate followed by errors.
+        words[18] = 64'hf7dc_bc7c_3c1c_0707;
+        ctls[18]  = 8'hff;
+        words[19] = 64'hfefe_fefe_fd33_2211;
+        ctls[19]  = 8'hf8;
+        // Two that need an error block to come back as errors (below).
+        words[20] = {D[63:16], 8'hfb, D[7:0]}; // a start in lane 1
+        ctls[20]  = 8'h02;
+        words[21] = {D[63:8], 8'h07}; // an idle, then data
+        ctls[21]  = 8'h01;
+
+        bad = 0;
+        raw = 0;
+
+        // Exact blocks.
+        txd = ID;
+        txc = 8'hff;
+        $assert(blk == {56'h0, 8'h1e, 2'b01}, "idle is type 1e with zero codes");
+        txd = words[4];
+        txc = ctls[4];
+        $assert(blk == {D[63:8], 8'h78, 2'b01}, "a start in lane 0 is type 78");
+        txd = D;
+        txc = 8'h00;
+        $assert(blk == {D, 2'b10}, "data has the data header");
+        txd = words[13];
+        txc = ctls[13];
+        $assert(blk == {32'h0, D[23:0], 8'hb4, 2'b01}, "a terminate in lane 3 is type b4");
+
+        // The round trip.
+        for i in 0..20 {
+            txd = words[i];
+            txc = ctls[i];
+            if rxd != txd || rxc != txc || err {
+                bad = bad + 1;
+            }
+        }
+        $assert(bad == 0, "every word a block carries comes back");
+
+        // Words with no block come back as errors, and decode cleanly as such.
+        for i in 20..22 {
+            txd = words[i];
+            txc = ctls[i];
+            if blk != {{7'h1e repeat 8}, 8'h1e, 2'b01} || rxd != 64'hfefe_fefe_fefe_fefe || rxc != 8'hff || err {
+                bad = bad + 1;
+            }
+        }
+        $assert(bad == 0, "a word with no block becomes an error block");
+
+        // Bad sync headers, and an unknown type.
+        raw = {D, 2'b00};
+        $assert(rawe && rawc == 8'hff, "header 00 is flagged");
+        raw = {D, 2'b11};
+        $assert(rawe, "header 11 is flagged");
+        raw = {56'h0, 8'h11, 2'b01};
+        $assert(rawe && rawd == 64'hfefe_fefe_fefe_fefe, "an unknown type is flagged");
+        clk.next(1);
+        $finish();
+    }
+}

@@ -514,6 +514,43 @@ mod tests {
     }
 }
 
+/// The bit fields of a `gt` bundle's registers, `<bundle>_control` and
+/// `<bundle>_status`. The generator wires them and `hio gt` reads them.
+pub mod gt {
+    /// `control`, bits [2:0]: the GT's `LOOPBACK` code (0 off, 1 near-end
+    /// PCS, 2 near-end PMA, 4 far-end PMA, 6 far-end PCS). As (low bit, width).
+    pub const CONTROL_LOOPBACK: (u32, u32) = (0, 3);
+    /// `control`, bits [7:4]: the PRBS the GT sends and checks, as its
+    /// `TXPRBSSEL` / `RXPRBSSEL` code (0 off, 1 PRBS-7, 2 PRBS-9, 3 PRBS-15,
+    /// 4 PRBS-23, 5 PRBS-31). As (low bit, width).
+    pub const CONTROL_PRBS: (u32, u32) = (4, 4);
+    /// `control`, bit 8: hold the transmitter quiet (`TXINHIBIT`).
+    pub const CONTROL_TX_INHIBIT: u32 = 8;
+    /// `control`, bit 9: hold the error counts at 0: `prbs_err` with the GT's
+    /// own PRBS error count, and `pcs_err`.
+    pub const CONTROL_PRBS_CLEAR: u32 = 9;
+    /// `control`, bit 12: hold the GTs of the bundle's quad in reset. Every
+    /// lane of the quad goes down with it: the GT IP has one reset.
+    pub const CONTROL_RESET: u32 = 12;
+
+    /// `status`, bit 0: the quad's transmitters are out of reset.
+    pub const STATUS_TX_DONE: u32 = 0;
+    /// `status`, bit 1: the quad's receivers are out of reset.
+    pub const STATUS_RX_DONE: u32 = 1;
+    /// `status`, bit 2: the lane's receive clock runs.
+    pub const STATUS_RX_CLOCK: u32 = 2;
+    /// `status`, bit 3: the PRBS checker has locked onto the pattern.
+    pub const STATUS_PRBS_LOCKED: u32 = 3;
+    /// `status`, bit 4: the channel's power is good.
+    pub const STATUS_POWER_GOOD: u32 = 4;
+    /// `status`, bit 5 (`pcs` only): the receiver has found where blocks
+    /// start.
+    pub const STATUS_BLOCK_LOCK: u32 = 5;
+    /// `status`, bit 6 (`pcs` only): 16 or more bad sync headers in the last
+    /// 125 us. The receiver gives the DUT local faults while it is set.
+    pub const STATUS_HI_BER: u32 = 6;
+}
+
 #[cfg(test)]
 mod addr_bits_tests {
     use super::addr_bits;

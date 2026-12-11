@@ -1,0 +1,53 @@
+/// Block lock of 10GBASE-R (IEEE 802.3 Clause 49, the lock state diagram):
+/// finds where blocks start by watching the sync headers.
+///
+/// A header is valid when its two bits differ. Unlocked, it slips one bit at
+/// the first invalid header; 64 valid headers in a row lock it. Locked, it
+/// counts invalid headers in each run of 64, and 16 in one run unlock it and
+/// slip.
+pub module pcs_block_lock (
+    i_clk: input clock,
+    i_rst: input reset,
+
+    /// The sync header of a block, and that there is one in this cycle.
+    i_header: input logic<2>,
+    i_valid : input logic   ,
+
+    /// To `hns::pcs_rx_gearbox`: drop one bit.
+    o_slip: output logic,
+    o_lock: output logic,
+) {
+    var lock   : logic   ;
+    var count  : logic<7>; // headers in this run
+    var invalid: logic<5>; // invalid headers in this run
+
+    let ok     : logic    = i_header[0] != i_header[1];
+    let count_n: logic<7> = count + 1;
+    let inval_n: logic<5> = invalid + (!ok as 5);
+
+    assign o_slip = i_valid && !ok && (!lock || inval_n == 16);
+    assign o_lock = lock;
+
+    always_ff {
+        if_reset {
+            lock    = 0;
+            count   = 0;
+            invalid = 0;
+        } else if i_valid {
+            if o_slip {
+                lock    = 0;
+                count   = 0;
+                invalid = 0;
+            } else if count_n == 64 {
+                if inval_n == 0 {
+                    lock = 1;
+                }
+                count   = 0;
+                invalid = 0;
+            } else {
+                count   = count_n;
+                invalid = inval_n;
+            }
+        }
+    }
+}

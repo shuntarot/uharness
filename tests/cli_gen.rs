@@ -2334,6 +2334,70 @@ fn a_missing_vivado_tcl_is_refused() {
     );
 }
 
+/// `[vivado] xdc` files are copied beside `synth.tcl` in order and read after
+/// the harness's constraints, before `user.tcl`, so the Tcl can still change
+/// them. One path or a list. Removing the key removes the copies.
+#[test]
+fn vivado_xdc_is_read_after_the_harness_constraints() {
+    let toml = format!(
+        "{HARNESS_TOML}\n[vivado]\ntcl = \"vivado.tcl\"\nxdc = [\"a/dut.xdc\", \"b/dut.xdc\"]\n"
+    );
+    let dir = fixture(&veryl_toml(), &toml);
+    fs::write(dir.path().join("vivado.tcl"), "set OPT_DIRECTIVE Explore\n").unwrap();
+    for (sub, text) in [("a", "# first\n"), ("b", "# second\n")] {
+        fs::create_dir_all(dir.path().join(sub)).unwrap();
+        fs::write(dir.path().join(sub).join("dut.xdc"), text).unwrap();
+    }
+    let output = run_gen(&dir, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let syn = dir.path().join("hns/syn");
+    let first = fs::read_to_string(syn.join("user1.xdc")).unwrap();
+    let second = fs::read_to_string(syn.join("user2.xdc")).unwrap();
+    assert!(first.contains("veryl-harness:generated") && first.contains("# first"));
+    assert!(second.contains("# second"), "{second}");
+
+    let synth = fs::read_to_string(syn.join("synth.tcl")).unwrap();
+    let harness = synth.find("read_xdc -unmanaged harness.xdc").unwrap();
+    let one = synth.find("read_xdc -unmanaged user1.xdc").unwrap();
+    let two = synth.find("read_xdc -unmanaged user2.xdc").unwrap();
+    let tcl = synth.find("source user.tcl").unwrap();
+    assert!(harness < one && one < two && two < tcl, "{synth}");
+
+    // One path, not a list.
+    let toml = format!("{HARNESS_TOML}\n[vivado]\nxdc = \"a/dut.xdc\"\n");
+    fs::write(dir.path().join("Harness.toml"), toml).unwrap();
+    assert_eq!(run_gen(&dir, &[]).status.code(), Some(0));
+    assert!(syn.join("user1.xdc").exists());
+    assert!(!syn.join("user2.xdc").exists());
+
+    fs::write(dir.path().join("Harness.toml"), HARNESS_TOML).unwrap();
+    assert_eq!(run_gen(&dir, &[]).status.code(), Some(0));
+    assert!(!syn.join("user1.xdc").exists());
+    let synth = fs::read_to_string(syn.join("synth.tcl")).unwrap();
+    assert!(!synth.contains("user1.xdc"), "{synth}");
+}
+
+/// A wrong path in `[vivado] xdc` is an error: a missing constraint would
+/// only show up as a timing or CDC fault on the board.
+#[test]
+fn a_missing_vivado_xdc_is_refused() {
+    let toml = format!("{HARNESS_TOML}\n[vivado]\nxdc = [\"nowhere.xdc\"]\n");
+    let dir = fixture(&veryl_toml(), &toml);
+    let output = run_gen(&dir, &["--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        value["error"]["code"],
+        "harness::manifest::vivado_xdc_unreadable"
+    );
+}
+
 #[allow(dead_code)]
 fn which_tclsh() -> Result<std::path::PathBuf, ()> {
     for dir in std::env::var("PATH").unwrap_or_default().split(':') {
@@ -4988,4 +5052,366 @@ fn the_markdown_map_lists_the_regions() {
         "{md}"
     );
     assert!(md.contains("moved by `mem_base_*`"), "{md}");
+}
+
+/// A `gt` bundle with no DUT ports: gen builds the GT IP recipe, its pins, a
+/// wrapper per quad, and the registers the host drives it with.
+#[test]
+fn a_gt_bundle_gets_the_ip_its_pins_and_its_registers() {
+    let harness = format!(
+        "{HARNESS_TOML}\n[bundle.p0]\nbacking = \"gt\"\nlane = \"sfp.0\"\n\n[bundle.p1]\nbacking = \"gt\"\nlane = \"sfp.1\"\n"
+    );
+    let dir = fixture(&veryl_toml(), &harness);
+    // Test values on a board with GTH; not the board's real SFP pins.
+    fs::write(
+        dir.path().join("gt.toml"),
+        "[gt.quad.226]\nrefclk = { index = 0, pin_p = \"P6\", freq_mhz = 156.25 }\n\n[gt.cage.sfp]\nkind = \"sfp\"\nlanes = [\n  { quad = 226, channel = \"X0Y10\", rx_p = \"T2\", tx_p = \"U4\" },\n  { quad = 226, channel = \"X0Y9\", rx_p = \"V2\", tx_p = \"W4\" },\n]\ntx_diffctrl = 12\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_veryl-harness"))
+        .args([
+            "gen",
+            "--target",
+            "xilinx/kcu105",
+            "--transport",
+            "jtag",
+            "--target-patch",
+            "gt.toml",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hns = dir.path().join("hns");
+    if let Err(why) = common::veryl_check(&hns) {
+        panic!("the GT harness does not check:\n{why}");
+    }
+
+    let tcl = fs::read_to_string(hns.join("syn/gt.tcl")).unwrap();
+    assert!(tcl.contains("-module_name hns_gt_226"), "{tcl}");
+    assert!(tcl.contains("CONFIG.preset {GTH-10GBASE-R}"), "{tcl}");
+    // Raw: the GT's PRBS checker does not lock through the preset's gearbox.
+    assert!(tcl.contains("CONFIG.TX_DATA_ENCODING {RAW}"), "{tcl}");
+    assert!(tcl.contains("CONFIG.RX_DATA_DECODING {RAW}"), "{tcl}");
+    assert!(tcl.contains("CONFIG.TX_LINE_RATE {10.3125}"), "{tcl}");
+    assert!(tcl.contains("CONFIG.RX_REFCLK_FREQUENCY {156.25}"), "{tcl}");
+    // Lanes in site order: the IP numbers its channels that way.
+    assert!(tcl.contains("CONFIG.CHANNEL_ENABLE {X0Y9 X0Y10}"), "{tcl}");
+    assert!(
+        tcl.contains("CONFIG.TX_REFCLK_SOURCE {X0Y9 clk0 X0Y10 clk0}"),
+        "{tcl}"
+    );
+    let ip = fs::read_to_string(hns.join("syn/ip.tcl")).unwrap();
+    assert!(has_command(&ip, "source gt.tcl"), "{ip}");
+    let synth = fs::read_to_string(hns.join("syn/synth.tcl")).unwrap();
+    assert!(has_command(&synth, "read_xdc gt.xdc"), "{synth}");
+
+    let xdc = fs::read_to_string(hns.join("syn/gt.xdc")).unwrap();
+    assert!(
+        xdc.contains("set_property PACKAGE_PIN P6 [get_ports { i_gt_226_refclk_p }]"),
+        "{xdc}"
+    );
+    assert!(xdc.contains("create_clock -period 6.400"), "{xdc}");
+    assert!(
+        xdc.contains("set_property PACKAGE_PIN V2 [get_ports { i_gt_p1_rx_p }]"),
+        "{xdc}"
+    );
+
+    let wrap = fs::read_to_string(hns.join("syn/hns_gt_226_wrap.v")).unwrap();
+    assert!(wrap.contains("module hns_gt_226_wrap ("), "{wrap}");
+    assert!(wrap.contains("IBUFDS_GTE3"), "{wrap}");
+    // Channel 0 of the IP is the lower site, p1 (X0Y9).
+    assert!(wrap.contains(".gthrxp_in ({p0_rx_p, p1_rx_p})"), "{wrap}");
+    assert!(wrap.contains(".txdiffctrl_in ({4'd12, 4'd12})"), "{wrap}");
+    // A raw IP has no gearbox ports.
+    assert!(!wrap.contains("txheader_in"), "{wrap}");
+    // No comment after a declaration: a comma behind it would be lost.
+    assert!(
+        !wrap
+            .lines()
+            .any(|l| l.contains("wire ") && l.contains("//")),
+        "{wrap}"
+    );
+
+    // Every crossing is bounded.
+    let harness_xdc = fs::read_to_string(hns.join("syn/harness.xdc")).unwrap();
+    for sync in [
+        "u_gt_226_refclk_sync",
+        // The IP's done flags come in its user clocks, not the window's.
+        "u_gt_226_done_sync",
+        "u_gt_p0_err_sync",
+        "u_gt_p0_stat_sync",
+        "u_gt_p0_txctl_sync",
+        "u_gt_p1_rxctl_sync",
+    ] {
+        assert!(harness_xdc.contains(sync), "{sync}: {harness_xdc}");
+    }
+
+    let map: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(hns.join("regs.json")).unwrap()).unwrap();
+    let names: Vec<&str> = map["registers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    for want in [
+        "p0_control",
+        "p0_status",
+        "p0_prbs_err",
+        "p0_refclk",
+        "p1_control",
+    ] {
+        assert!(names.contains(&want), "{want}: {names:?}");
+    }
+}
+
+/// A 100 MHz reference clock cannot make 10GBASE-R; the error offers a rate
+/// it can make, and `line_gbps` takes it.
+#[test]
+fn a_gt_bundle_runs_at_the_rate_its_refclk_makes() {
+    let generate = |line: &str| {
+        let harness =
+            format!("{HARNESS_TOML}\n[bundle.p0]\nbacking = \"gt\"\nlane = \"sfp.0\"\n{line}");
+        let dir = fixture(&veryl_toml(), &harness);
+        // Test values; not the board's real SFP pins.
+        fs::write(
+            dir.path().join("gt.toml"),
+            "[gt.quad.226]\nrefclk = { index = 0, pin_p = \"P6\", freq_mhz = 100 }\n\n[gt.cage.sfp]\nkind = \"sfp\"\nlanes = [{ quad = 226, channel = \"X0Y10\", rx_p = \"T2\", tx_p = \"U4\" }]\ntx_diffctrl = 12\n",
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_veryl-harness"))
+            .args([
+                "gen",
+                "--target",
+                "xilinx/kcu105",
+                "--transport",
+                "jtag",
+                "--target-patch",
+                "gt.toml",
+            ])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        (dir, out)
+    };
+
+    let (_dir, out) = generate("");
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot make 10.3125 Gb/s"), "{stderr}");
+    assert!(stderr.contains("line_gbps = 10.3"), "{stderr}");
+
+    let (dir, out) = generate("line_gbps = 10.0\n");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hns = dir.path().join("hns");
+    let tcl = fs::read_to_string(hns.join("syn/gt.tcl")).unwrap();
+    assert!(tcl.contains("CONFIG.TX_LINE_RATE {10}"), "{tcl}");
+    assert!(tcl.contains("CONFIG.TX_REFCLK_FREQUENCY {100}"), "{tcl}");
+    // The user clock is 10 GHz / 64 = 156.25 MHz: 6.400 ns.
+    let xdc = fs::read_to_string(hns.join("syn/harness.xdc")).unwrap();
+    let bound = xdc
+        .split("u_gt_p0_txctl_sync/")
+        .nth(1)
+        .and_then(|rest| rest.lines().nth(2))
+        .unwrap_or_default();
+    assert!(bound.ends_with(" 6.400"), "{bound}\n{xdc}");
+}
+
+/// A `gt` bundle on a board without GTs in its description fails, and says
+/// what the description needs.
+#[test]
+fn a_gt_bundle_on_a_target_without_gt_is_rejected() {
+    let harness = format!("{HARNESS_TOML}\n[bundle.p0]\nbacking = \"gt\"\nlane = \"sfp.0\"\n");
+    let dir = fixture(&veryl_toml(), &harness);
+    let out = Command::new(env!("CARGO_BIN_EXE_veryl-harness"))
+        .args(["gen", "--target", "xilinx/kcu105", "--transport", "jtag"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("has no `[gt]`"), "{stderr}");
+}
+
+/// A DUT that is a MAC: a register bundle on an MMCM clock, and XGMII in the
+/// clocks of a GT. A test moves `o_p0_txd` to another domain or narrows it.
+fn pcs_dut(txd_domain: &str, txd_width: u32) -> String {
+    format!(
+        r#"
+module dut_top (
+    i_clk        : input  'core clock    ,
+    i_rst        : input  'core reset    ,
+    i_csr_wdata  : input  'core logic<8> ,
+    o_csr_rdata  : output 'core logic<8> ,
+    i_tx_clk     : input  'tx   clock    ,
+    i_tx_rst     : input  'tx   reset    ,
+    i_rx_clk     : input  'rx   clock    ,
+    o_p0_txd     : output '{txd_domain} logic<{txd_width}>,
+    o_p0_txc     : output 'tx   logic<8> ,
+    i_p0_tx_ready: input  'tx   logic    ,
+    i_p0_rxd     : input  'rx   logic<64>,
+    i_p0_rxc     : input  'rx   logic<8> ,
+    i_p0_rx_valid: input  'rx   logic    ,
+) {{
+    always_ff (i_clk, i_rst) {{
+        if_reset {{
+            o_csr_rdata = 0;
+        }} else {{
+            o_csr_rdata = i_csr_wdata;
+        }}
+    }}
+    unsafe (cdc) {{
+        always_ff (i_tx_clk, i_tx_rst) {{
+            if_reset {{
+                o_p0_txd = 0;
+                o_p0_txc = 8'hff;
+            }} else if i_p0_tx_ready {{
+                o_p0_txd = 0;
+                o_p0_txc = 8'hff;
+            }}
+        }}
+    }}
+}}
+"#
+    )
+}
+
+/// Generates the `pcs_dut` with the given clock lines, on a test GT lane.
+fn generate_pcs(dut: &str, clocks: &str) -> (tempfile::TempDir, std::process::Output) {
+    let harness = format!(
+        "[dut]\nmodule = \"dut_top\"\n\n[clock.i_clk]\nfreq_mhz = 200\n{clocks}\n[bundle.csr]\ncontract = \"fixed_latency\"\nlatency = 1\nbacking = \"reg\"\n\n[bundle.p0]\nbacking = \"gt\"\nlane = \"sfp.0\"\npcs = \"10gbase-r\"\n"
+    );
+    let dir = fixture(&veryl_toml(), &harness);
+    fs::write(dir.path().join("src").join("fixture.veryl"), dut).unwrap();
+    // Test values; not the board's real SFP pins.
+    fs::write(
+        dir.path().join("gt.toml"),
+        "[gt.quad.226]\nrefclk = { index = 0, pin_p = \"P6\", freq_mhz = 156.25 }\n\n[gt.cage.sfp]\nkind = \"sfp\"\nlanes = [{ quad = 226, channel = \"X0Y10\", rx_p = \"T2\", tx_p = \"U4\" }]\ntx_diffctrl = 12\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_veryl-harness"))
+        .args([
+            "gen",
+            "--target",
+            "xilinx/kcu105",
+            "--transport",
+            "jtag",
+            "--target-patch",
+            "gt.toml",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    (dir, out)
+}
+
+const PCS_CLOCKS: &str =
+    "\n[clock.i_tx_clk]\nfrom = \"p0.tx\"\n\n[clock.i_rx_clk]\nfrom = \"p0.rx\"\n";
+
+/// A `gt` bundle with `pcs`: the DUT's XGMII meets the PCS, its clocks are the
+/// GT's, its reset in the transmit clock is released there, and the PCS has
+/// its registers and bounded crossings.
+#[test]
+fn a_pcs_bundle_gives_the_dut_xgmii_in_the_gt_clocks() {
+    let (dir, out) = generate_pcs(&pcs_dut("tx", 64), PCS_CLOCKS);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hns = dir.path().join("hns");
+    if let Err(why) = common::veryl_check(&hns) {
+        panic!("the PCS harness does not check:\n{why}");
+    }
+
+    let top = tight(&fs::read_to_string(hns.join("src/top.veryl")).unwrap());
+    for want in [
+        "i_tx_clk : gt_226_tx_clk ,",
+        "i_rx_clk : gt_p0_rx_clk ,",
+        "i_tx_rst : drst_gt_tx_p0 ,",
+        "o_p0_txd : xg_p0_txd ,",
+        "i_p0_rx_valid: xg_p0_rx_valid,",
+        "var xg_p0_txd : 'gt_tx_226 logic<64>;",
+        "var xg_p0_rxd : 'gt_rx_p0 logic<64>;",
+        "inst u_gt_p0_pcs_tx: hns::pcs_tx (",
+        // 125 us of 161.13 MHz.
+        "BER_CYCLES: 20142,",
+    ] {
+        assert!(top.contains(want), "{want}\n{top}");
+    }
+    // In the simulation top the PCS loops back on the window clock.
+    let sim = tight(&fs::read_to_string(hns.join("src/sim.veryl")).unwrap());
+    assert!(sim.contains("i_data : xg_p0_line ,"), "{sim}");
+
+    let wrap = fs::read_to_string(hns.join("syn/hns_gt_226_wrap.v")).unwrap();
+    assert!(
+        wrap.contains(".gtwiz_userdata_tx_in ({p0_tx_data})"),
+        "{wrap}"
+    );
+
+    let harness_xdc = fs::read_to_string(hns.join("syn/harness.xdc")).unwrap();
+    for sync in ["u_gt_p0_pcs_sync", "u_gt_tx_p0_rst_sync"] {
+        assert!(harness_xdc.contains(sync), "{sync}: {harness_xdc}");
+    }
+
+    let map = fs::read_to_string(hns.join("regs.json")).unwrap();
+    assert!(map.contains("\"p0_pcs_err\""), "{map}");
+}
+
+/// What `gen` refuses about a PCS bundle's clocks and ports, and that each
+/// message names the fix.
+#[test]
+fn a_pcs_bundle_is_refused_when_its_clocks_or_ports_do_not_fit() {
+    let refused = |dut: String, clocks: &str| {
+        let (_dir, out) = generate_pcs(&dut, clocks);
+        assert_ne!(out.status.code(), Some(0));
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+
+    // No DUT clock takes the receive clock.
+    let stderr = refused(
+        pcs_dut("tx", 64),
+        "\n[clock.i_tx_clk]\nfrom = \"p0.tx\"\n\n[clock.i_rx_clk]\nfreq_mhz = 100\n",
+    );
+    assert!(
+        stderr.contains("no DUT clock port takes `p0.rx`"),
+        "{stderr}"
+    );
+
+    // `from` names a bundle without a PCS.
+    let stderr = refused(
+        pcs_dut("tx", 64),
+        "\n[clock.i_tx_clk]\nfrom = \"csr.tx\"\n\n[clock.i_rx_clk]\nfrom = \"p0.rx\"\n",
+    );
+    assert!(stderr.contains("not a `gt` one"), "{stderr}");
+    assert!(stderr.contains("GT bundles with `pcs`: p0"), "{stderr}");
+
+    // A transmit port in the receive clock's domain.
+    let stderr = refused(pcs_dut("rx", 64), PCS_CLOCKS);
+    assert!(
+        stderr.contains("`o_p0_txd` of bundle `p0` is in domain `'rx`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("`i_tx_clk`"), "{stderr}");
+
+    // XGMII is 64 bits.
+    let stderr = refused(pcs_dut("tx", 32), PCS_CLOCKS);
+    assert!(stderr.contains("but `txd` needs"), "{stderr}");
+    assert!(
+        stderr.contains("Declare `o_p0_txd` as `output logic<64>`"),
+        "{stderr}"
+    );
 }

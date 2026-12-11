@@ -1,0 +1,609 @@
+/// `hns::frame_fifo` between a fast write clock and a slower read clock.
+///
+/// Frames from `frame_gen` go in with no ready, as from `mac_rx`, and come out
+/// to `frame_check`, which stalls at random. Good frames all arrive whole and
+/// in order; frames with tuser are dropped; frames that find the FIFO full are
+/// dropped and counted, and the ones after them get through; a frame longer
+/// than the FIFO is dropped. A reset of the read side alone empties the FIFO,
+/// and nothing stale comes out after it.
+#[test(frame_fifo_keeps_whole_good_frames)]
+module test_frame_fifo {
+    inst wclk: $tb::clock_gen #( period: 2 );
+    inst rclk: $tb::clock_gen #( period: 3 );
+    inst wrst: $tb::reset_gen (
+        clk: wclk,
+    );
+    inst rrst: $tb::reset_gen (
+        clk: rclk,
+    );
+    // The FIFO's read side only, so the checker keeps its counts.
+    inst frst: $tb::reset_gen (
+        clk: rclk,
+    );
+
+    // 32 beats: 256 bytes.
+    const DEPTH: u32 = 32;
+
+    var g_start: logic    ;
+    var g_count: logic<16>;
+    var g_lmin : logic<14>;
+    var g_lmax : logic<14>;
+    var g_lstep: logic<14>;
+    var g_gap  : logic<8> ;
+    var g_bad  : logic    ;
+    var busy   : logic    ;
+    var c_clear: logic    ;
+    var c_stall: logic    ;
+    var c_block: logic    ;
+
+    var gv: logic    ;
+    var gd: logic<64>;
+    var gk: logic<8> ;
+    var gl: logic    ;
+    var gu: logic    ;
+
+    inst u_gen: frame_gen (
+        i_clk     : wclk               ,
+        i_rst     : wrst               ,
+        i_start   : g_start            ,
+        i_count   : g_count            ,
+        i_dmac    : 48'h01_0000_0000_02,
+        i_smac    : 48'h00_0000_0000_02,
+        i_len_min : g_lmin             ,
+        i_len_max : g_lmax             ,
+        i_len_step: g_lstep            ,
+        i_gap     : g_gap              ,
+        i_bad     : g_bad              ,
+        o_busy    : busy               ,
+        o_tvalid  : gv                 ,
+        o_tdata   : gd                 ,
+        o_tkeep   : gk                 ,
+        o_tlast   : gl                 ,
+        o_tuser   : gu                 ,
+    );
+
+    var ev_frame: logic    ;
+    var ev_bad  : logic    ;
+    var ev_full : logic    ;
+    var ov      : logic    ;
+    var od      : logic<64>;
+    var ok      : logic<8> ;
+    var ol      : logic    ;
+    var cr      : logic    ;
+
+    inst u_fifo: frame_fifo #(
+        DEPTH: DEPTH,
+    ) (
+        is_clk     : wclk    ,
+        is_rst     : wrst    ,
+        is_tvalid  : gv      ,
+        is_tdata   : gd      ,
+        is_tkeep   : gk      ,
+        is_tlast   : gl      ,
+        is_tuser   : gu      ,
+        os_tready  : _       ,
+        os_ev_frame: ev_frame,
+        os_ev_bad  : ev_bad  ,
+        os_ev_full : ev_full ,
+        id_clk     : rclk    ,
+        id_rst     : frst    ,
+        od_tvalid  : ov      ,
+        od_tdata   : od      ,
+        od_tkeep   : ok      ,
+        od_tlast   : ol      ,
+        id_tready  : cr      ,
+    );
+
+    var c_frames: logic<32>;
+    var c_derr  : logic<32>;
+    var c_oerr  : logic<32>;
+
+    inst u_chk: frame_check (
+        i_clk      : rclk    ,
+        i_rst      : rrst    ,
+        i_clear    : c_clear ,
+        i_stall    : c_stall ,
+        i_block    : c_block ,
+        i_tvalid   : ov      ,
+        i_tdata    : od      ,
+        i_tkeep    : ok      ,
+        i_tlast    : ol      ,
+        i_tuser    : 1'b0    ,
+        o_tready   : cr      ,
+        o_frames   : c_frames,
+        o_bytes    : _       ,
+        o_data_err : c_derr  ,
+        o_order_err: c_oerr  ,
+        o_last_dmac: _       ,
+        o_last_smac: _       ,
+        o_last_len : _       ,
+    );
+
+    var n_kept: logic<32>;
+    var n_bad : logic<32>;
+    var n_full: logic<32>;
+
+    always_ff (wclk, wrst) {
+        if_reset {
+            n_kept = 0;
+            n_bad  = 0;
+            n_full = 0;
+        } else {
+            n_kept = n_kept + {31'b0, ev_frame};
+            n_bad  = n_bad + {31'b0, ev_bad};
+            n_full = n_full + {31'b0, ev_full};
+        }
+    }
+
+    // Sends `count` frames and waits until the read side has drained.
+    function run (
+        count: input logic<16>,
+        lmin : input logic<14>,
+        lmax : input logic<14>,
+        lstep: input logic<14>,
+        gap  : input logic<8> ,
+    ) {
+        g_count = count;
+        g_lmin  = lmin;
+        g_lmax  = lmax;
+        g_lstep = lstep;
+        g_gap   = gap;
+        g_start = 1;
+        wclk.next(1);
+        g_start = 0;
+        wclk.next(2);
+        for _i in 0..100000 {
+            if busy {
+                wclk.next(1);
+            }
+        }
+        for _i in 0..100000 {
+            if c_frames != n_kept && !c_block {
+                rclk.next(1);
+            }
+        }
+        rclk.next(20);
+    }
+
+    var mark : logic<32>;
+    var oerrs: logic<32>;
+
+    // A clock runs only while a process waits on it, so each clock gets a
+    // process of its own: the pointers have to cross while the main process
+    // waits on the other clock.
+    initial {
+        for _i in 0..10000000 {
+            wclk.next(1);
+        }
+    }
+
+    initial {
+        for _i in 0..10000000 {
+            rclk.next(1);
+        }
+    }
+
+    initial {
+        g_start = 0;
+        g_count = 0;
+        g_lmin  = 60;
+        g_lmax  = 60;
+        g_lstep = 0;
+        g_gap   = 0;
+        g_bad   = 0;
+        c_clear = 0;
+        c_stall = 1;
+        c_block = 0;
+
+        wrst.assert(wclk);
+        rrst.assert(rclk);
+        frst.assert(rclk);
+        wclk.next(5);
+
+        // 1. Gaps wide enough for the slower, stalling reader: all arrive.
+        run(100, 60, 200, 7, 100);
+        $assert(n_kept == 100 && n_bad == 0 && n_full == 0, "1: all kept");
+        $assert(c_frames == 100 && c_derr == 0 && c_oerr == 0, "1: all arrive in order");
+
+        // 2. Frames with tuser are dropped, and nothing of them comes out.
+        g_bad = 1;
+        run(10, 60, 200, 7, 40);
+        g_bad = 0;
+        $assert(n_bad == 10 && n_kept == 100, "2: bad frames dropped");
+        $assert(c_frames == 100 && c_derr == 0, "2: none came out");
+
+        // 3. The reader stops; the FIFO fills and drops the rest. When the
+        //    reader starts again the kept frames come out whole.
+        c_block = 1;
+        run(20, 64, 64, 0, 4);
+        $assert(n_full != 0 && n_kept + n_full == 120, "3: full drops counted");
+        c_block = 0;
+        for _i in 0..100000 {
+            if c_frames != n_kept {
+                rclk.next(1);
+            }
+        }
+        $assert(c_frames == n_kept && c_derr == 0, "3: kept frames arrive whole");
+
+        // 4. A frame longer than the FIFO can never fit; the next ones do.
+        mark = n_full;
+        run(1, 300, 300, 0, 40);
+        $assert(n_full == mark + 1, "4: long frame dropped");
+        run(5, 60, 60, 0, 40);
+        $assert(c_frames == n_kept && c_derr == 0, "4: later frames arrive");
+
+        // 5. The read side is reset alone, as when its clock is a GT's: the
+        //    write side is reset with it, so no stale entry comes out, and
+        //    the frames after it arrive in order. (The frames dropped in 3
+        //    are already counted as order errors.)
+        mark  = c_frames;
+        oerrs = c_oerr;
+        frst.assert(rclk);
+        rclk.next(200);
+        $assert(c_frames == mark && c_derr == 0 && c_oerr == oerrs, "5: nothing stale");
+        mark = n_kept;
+        run(5, 60, 60, 0, 40);
+        $assert(n_kept == mark + 5, "5: the write side kept them");
+        $assert(c_frames == n_kept && c_derr == 0 && c_oerr == oerrs, "5: later frames arrive in order");
+        $finish();
+    }
+}
+
+/// `hns::frame_fifo` 128 bits wide. The upper half of each beat carries the
+/// lower half inverted, and its tkeep a copy, so every bit of the wider entry
+/// is checked on the way out; the lower half goes to `frame_check`. The
+/// reader keeps up, so nothing is dropped (dropping is the other test's).
+#[test(frame_fifo_carries_a_wider_beat)]
+module test_frame_fifo_wide {
+    inst wclk: $tb::clock_gen #( period: 3 );
+    inst rclk: $tb::clock_gen #( period: 2 );
+    inst wrst: $tb::reset_gen (
+        clk: wclk,
+    );
+    inst rrst: $tb::reset_gen (
+        clk: rclk,
+    );
+
+    var g_start: logic    ;
+    var busy   : logic    ;
+    var gv     : logic    ;
+    var gd     : logic<64>;
+    var gk     : logic<8> ;
+    var gl     : logic    ;
+
+    inst u_gen: frame_gen (
+        i_clk     : wclk               ,
+        i_rst     : wrst               ,
+        i_start   : g_start            ,
+        i_count   : 16'd50             ,
+        i_dmac    : 48'h01_0000_0000_02,
+        i_smac    : 48'h00_0000_0000_02,
+        i_len_min : 14'd60             ,
+        i_len_max : 14'd1514           ,
+        i_len_step: 14'd29             ,
+        i_gap     : 8'd2               ,
+        i_bad     : 1'b0               ,
+        o_busy    : busy               ,
+        o_tvalid  : gv                 ,
+        o_tdata   : gd                 ,
+        o_tkeep   : gk                 ,
+        o_tlast   : gl                 ,
+        o_tuser   : _                  ,
+    );
+
+    var n_kept: logic<32> ;
+    var kept  : logic     ;
+    var ov    : logic     ;
+    var od    : logic<128>;
+    var ok    : logic<16> ;
+    var ol    : logic     ;
+    var cr    : logic     ;
+
+    inst u_fifo: frame_fifo #(
+        DEPTH: 256,
+        WIDTH: 128,
+    ) (
+        is_clk     : wclk     ,
+        is_rst     : wrst     ,
+        is_tvalid  : gv       ,
+        is_tdata   : {~gd, gd},
+        is_tkeep   : {gk, gk},
+        is_tlast   : gl       ,
+        is_tuser   : 1'b0     ,
+        os_tready  : _        ,
+        os_ev_frame: kept     ,
+        os_ev_bad  : _        ,
+        os_ev_full : _        ,
+        id_clk     : rclk     ,
+        id_rst     : rrst     ,
+        od_tvalid  : ov       ,
+        od_tdata   : od       ,
+        od_tkeep   : ok       ,
+        od_tlast   : ol       ,
+        id_tready  : cr       ,
+    );
+
+    var c_frames: logic<32>;
+    var c_derr  : logic<32>;
+    var c_oerr  : logic<32>;
+
+    inst u_chk: frame_check (
+        i_clk      : rclk    ,
+        i_rst      : rrst    ,
+        i_clear    : 1'b0    ,
+        i_stall    : 1'b0    ,
+        i_block    : 1'b0    ,
+        i_tvalid   : ov      ,
+        i_tdata    : od[63:0],
+        i_tkeep    : ok[7:0] ,
+        i_tlast    : ol      ,
+        i_tuser    : 1'b0    ,
+        o_tready   : cr      ,
+        o_frames   : c_frames,
+        o_bytes    : _       ,
+        o_data_err : c_derr  ,
+        o_order_err: c_oerr  ,
+        o_last_dmac: _       ,
+        o_last_smac: _       ,
+        o_last_len : _       ,
+    );
+
+    // Beats whose upper half is not the lower half inverted.
+    var n_upper: logic<32>;
+
+    always_ff (rclk, rrst) {
+        if_reset {
+            n_upper = 0;
+        } else if ov && cr && (od[127:64] != ~od[63:0] || ok[15:8] != ok[7:0]) {
+            n_upper = n_upper + 1;
+        }
+    }
+
+    always_ff (wclk, wrst) {
+        if_reset {
+            n_kept = 0;
+        } else {
+            n_kept = n_kept + {31'b0, kept};
+        }
+    }
+
+    initial {
+        for _i in 0..10000000 {
+            wclk.next(1);
+        }
+    }
+
+    initial {
+        for _i in 0..10000000 {
+            rclk.next(1);
+        }
+    }
+
+    initial {
+        g_start = 0;
+        wrst.assert(wclk);
+        rrst.assert(rclk);
+        wclk.next(5);
+
+        g_start = 1;
+        wclk.next(1);
+        g_start = 0;
+        wclk.next(2);
+        for _i in 0..1000000 {
+            if busy || c_frames <: 50 {
+                rclk.next(1);
+            }
+        }
+        rclk.next(20);
+        $assert(n_kept == 50, "all kept");
+        $assert(c_frames == 50 && c_derr == 0 && c_oerr == 0, "all arrive in order");
+        $assert(n_upper == 0, "the upper half arrives as it went in");
+        $finish();
+    }
+}
+
+/// `hns::frame_fifo` with WAIT = 1, fed by a writer that keeps tvalid high
+/// until tready, as an AXI stream does: the read side of a second, deeper
+/// FIFO. A small FIFO and a stalling reader keep it full, and no frame is
+/// lost to that; a frame longer than the FIFO is still dropped.
+#[test(frame_fifo_holds_a_waiting_writer)]
+module test_frame_fifo_wait {
+    inst wclk: $tb::clock_gen #( period: 2 );
+    inst rclk: $tb::clock_gen #( period: 3 );
+    inst wrst: $tb::reset_gen (
+        clk: wclk,
+    );
+    inst rrst: $tb::reset_gen (
+        clk: rclk,
+    );
+
+    var g_start: logic    ;
+    var g_count: logic<16>;
+    var g_lmin : logic<14>;
+    var g_lmax : logic<14>;
+    var g_lstep: logic<14>;
+    var busy   : logic    ;
+    var gv     : logic    ;
+    var gd     : logic<64>;
+    var gk     : logic<8> ;
+    var gl     : logic    ;
+
+    inst u_gen: frame_gen (
+        i_clk     : wclk               ,
+        i_rst     : wrst               ,
+        i_start   : g_start            ,
+        i_count   : g_count            ,
+        i_dmac    : 48'h01_0000_0000_02,
+        i_smac    : 48'h00_0000_0000_02,
+        i_len_min : g_lmin             ,
+        i_len_max : g_lmax             ,
+        i_len_step: g_lstep            ,
+        i_gap     : 8'd0               ,
+        i_bad     : 1'b0               ,
+        o_busy    : busy               ,
+        o_tvalid  : gv                 ,
+        o_tdata   : gd                 ,
+        o_tkeep   : gk                 ,
+        o_tlast   : gl                 ,
+        o_tuser   : _                  ,
+    );
+
+    // The waiting writer: a deep FIFO's read side holds each beat until it
+    // is taken.
+    var av: logic    ;
+    var ad: logic<64>;
+    var ak: logic<8> ;
+    var al: logic    ;
+    var ar: logic    ;
+
+    inst u_src: frame_fifo #(
+        DEPTH: 4096,
+    ) (
+        is_clk     : wclk,
+        is_rst     : wrst,
+        is_tvalid  : gv  ,
+        is_tdata   : gd  ,
+        is_tkeep   : gk  ,
+        is_tlast   : gl  ,
+        is_tuser   : 1'b0,
+        os_tready  : _   ,
+        os_ev_frame: _   ,
+        os_ev_bad  : _   ,
+        os_ev_full : _   ,
+        id_clk     : wclk,
+        id_rst     : wrst,
+        od_tvalid  : av  ,
+        od_tdata   : ad  ,
+        od_tkeep   : ak  ,
+        od_tlast   : al  ,
+        id_tready  : ar  ,
+    );
+
+    var kept: logic    ;
+    var full: logic    ;
+    var ov  : logic    ;
+    var od  : logic<64>;
+    var ok  : logic<8> ;
+    var ol  : logic    ;
+    var cr  : logic    ;
+
+    inst u_fifo: frame_fifo #(
+        DEPTH: 32,
+        WAIT : 1 ,
+    ) (
+        is_clk     : wclk,
+        is_rst     : wrst,
+        is_tvalid  : av  ,
+        is_tdata   : ad  ,
+        is_tkeep   : ak  ,
+        is_tlast   : al  ,
+        is_tuser   : 1'b0,
+        os_tready  : ar  ,
+        os_ev_frame: kept,
+        os_ev_bad  : _   ,
+        os_ev_full : full,
+        id_clk     : rclk,
+        id_rst     : rrst,
+        od_tvalid  : ov  ,
+        od_tdata   : od  ,
+        od_tkeep   : ok  ,
+        od_tlast   : ol  ,
+        id_tready  : cr  ,
+    );
+
+    var c_frames: logic<32>;
+    var c_derr  : logic<32>;
+    var c_oerr  : logic<32>;
+
+    inst u_chk: frame_check (
+        i_clk      : rclk    ,
+        i_rst      : rrst    ,
+        i_clear    : 1'b0    ,
+        i_stall    : 1'b1    ,
+        i_block    : 1'b0    ,
+        i_tvalid   : ov      ,
+        i_tdata    : od      ,
+        i_tkeep    : ok      ,
+        i_tlast    : ol      ,
+        i_tuser    : 1'b0    ,
+        o_tready   : cr      ,
+        o_frames   : c_frames,
+        o_bytes    : _       ,
+        o_data_err : c_derr  ,
+        o_order_err: c_oerr  ,
+        o_last_dmac: _       ,
+        o_last_smac: _       ,
+        o_last_len : _       ,
+    );
+
+    var n_kept: logic<32>;
+    var n_full: logic<32>;
+
+    always_ff (wclk, wrst) {
+        if_reset {
+            n_kept = 0;
+            n_full = 0;
+        } else {
+            n_kept = n_kept + {31'b0, kept};
+            n_full = n_full + {31'b0, full};
+        }
+    }
+
+    function run (
+        count: input logic<16>,
+        lmin : input logic<14>,
+        lmax : input logic<14>,
+        lstep: input logic<14>,
+        want : input logic<32>,
+    ) {
+        g_count = count;
+        g_lmin  = lmin;
+        g_lmax  = lmax;
+        g_lstep = lstep;
+        g_start = 1;
+        wclk.next(1);
+        g_start = 0;
+        wclk.next(2);
+        for _i in 0..2000000 {
+            if busy || av || c_frames <: want {
+                rclk.next(1);
+            }
+        }
+        rclk.next(50);
+    }
+
+    initial {
+        for _i in 0..100000000 {
+            wclk.next(1);
+        }
+    }
+
+    initial {
+        for _i in 0..100000000 {
+            rclk.next(1);
+        }
+    }
+
+    initial {
+        g_start = 0;
+        g_count = 0;
+        g_lmin  = 60;
+        g_lmax  = 60;
+        g_lstep = 0;
+        wrst.assert(wclk);
+        rrst.assert(rclk);
+        wclk.next(5);
+
+        // 1. Back to back into a 32-beat FIFO and a slow, stalling reader.
+        run(100, 60, 200, 7, 100);
+        $assert(n_full == 0 && n_kept == 100, "1: no frame lost to a full FIFO");
+        $assert(c_frames == 100 && c_derr == 0 && c_oerr == 0, "1: all arrive in order");
+
+        // 2. A frame longer than the FIFO is dropped; the ones after arrive.
+        run(1, 300, 300, 0, 100);
+        $assert(n_full == 1, "2: the long frame is dropped");
+        run(5, 60, 60, 0, 105);
+        $assert(c_frames == 105 && c_derr == 0, "2: later frames arrive");
+        $finish();
+    }
+}

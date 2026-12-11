@@ -1,0 +1,94 @@
+/// XGMII characters and the CRC-32 of the Ethernet FCS, for `mac_tx` and
+/// `mac_rx`.
+///
+/// XGMII here is 64 bits: lane i is d[8i+7:8i] with control bit c[i].
+///
+/// On the other side, a frame moves as a stream of 64-bit beats with the
+/// AXI4-Stream signals tvalid, tdata, tkeep, tlast and tuser. Byte 0 of a
+/// frame is lane 0 of its first beat; tkeep is ones from bit 0, so only the
+/// last beat is partly filled. tuser on the last beat marks a bad frame.
+pub package mac_pkg {
+    const IDLE : logic<8> = 8'h07;
+    const START: logic<8> = 8'hfb;
+    const TERM : logic<8> = 8'hfd;
+    const ERROR: logic<8> = 8'hfe;
+
+    const IDLE_D: logic<64> = 64'h0707_0707_0707_0707;
+    const IDLE_C: logic<8>  = 8'hff;
+    // Start, 6 preamble bytes, SFD.
+    const PRE_D: logic<64> = 64'hd555_5555_5555_55fb;
+    const PRE_C: logic<8>  = 8'h01;
+
+    const MIN_FRAME: u32 = 60; // without FCS; shorter frames get zero padding
+    const IFG      : u32 = 12; // idle bytes between frames, T included
+
+    const CRC_INIT   : logic<32> = 32'hffff_ffff;
+    const CRC_POLY   : logic<32> = 32'hedb8_8320; // 0x04c11db7, bit reversed
+    const CRC_RESIDUE: logic<32> = 32'hdebb_20e3; // CRC after data and a good FCS
+
+    /// Add one byte to the CRC.
+    function crc_byte (
+        crc : input logic<32>,
+        data: input logic<8> ,
+    ) -> logic<32> {
+        var c: logic<32>;
+        c = crc ^ {24'b0, data};
+        for _i in 0..8 {
+            if c[0] {
+                c = (c >> 1) ^ CRC_POLY;
+            } else {
+                c = c >> 1;
+            }
+        }
+        return c;
+    }
+
+    /// Add bytes 0..n-1 of a beat to the CRC (n = 0..8).
+    ///
+    /// The CRC after each byte is computed unconditionally and one is picked
+    /// at the end. Picking per byte puts eight multiplexers in a row, which
+    /// does not meet 161 MHz in `mac_rx` (measured); the unconditional chain
+    /// is XOR only and synthesis flattens it.
+    function crc_beat (
+        crc : input logic<32>,
+        data: input logic<64>,
+        n   : input logic<4> ,
+    ) -> logic<32> {
+        var c: logic<32>;
+        var r: logic<32>;
+        c = crc;
+        r = crc;
+        for i in 0..8 {
+            c = crc_byte(c, data[8 * i+:8]);
+            if n == (i + 1) as 4 {
+                r = c;
+            }
+        }
+        return r;
+    }
+
+    /// Number of bytes in a beat. tkeep is 1s from bit 0.
+    function keep_bytes (
+        keep: input logic<8>,
+    ) -> logic<4> {
+        var n: logic<4>;
+        n = 0;
+        for i in 0..8 {
+            if keep[i] {
+                n = (i + 1) as 4;
+            }
+        }
+        return n;
+    }
+
+    /// tkeep for n bytes (n = 0..8).
+    function bytes_keep (
+        n: input logic<4>,
+    ) -> logic<8> {
+        var k: logic<8>;
+        for i in 0..8 {
+            k[i] = (i as 4) <: n;
+        }
+        return k;
+    }
+}

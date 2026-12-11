@@ -202,6 +202,16 @@ pub fn capability(backing: Backing) -> Capability {
             needs_pcie: false,
             needs: &[],
         },
+
+        // A GT on a board lane. It has no DUT port, so no contract reaches
+        // this table; `gt::resolve` checks it against the target instead.
+        Backing::Gt => Capability {
+            serves_dut_requests: false,
+            deterministic: true,
+            sink: false,
+            needs_pcie: false,
+            needs: &[],
+        },
     }
 }
 
@@ -213,6 +223,8 @@ fn can_stall_the_dut(contract: Contract) -> bool {
         Contract::ValidReady | Contract::Axi | Contract::Corebus => true,
         // The DUT is the APB slave; it is never the one kept waiting.
         Contract::FixedLatency | Contract::ValidOnly | Contract::Apb => false,
+        // `tx_ready` holds a word, but the line never waits for the DUT.
+        Contract::Xgmii => false,
     }
 }
 
