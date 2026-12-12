@@ -5065,7 +5065,7 @@ fn a_gt_bundle_gets_the_ip_its_pins_and_its_registers() {
     // Test values on a board with GTH; not the board's real SFP pins.
     fs::write(
         dir.path().join("gt.toml"),
-        "[gt.quad.226]\nrefclk = { index = 0, pin_p = \"P6\", freq_mhz = 156.25 }\n\n[gt.cage.sfp]\nkind = \"sfp\"\nlanes = [\n  { quad = 226, channel = \"X0Y10\", rx_p = \"T2\", tx_p = \"U4\" },\n  { quad = 226, channel = \"X0Y9\", rx_p = \"V2\", tx_p = \"W4\" },\n]\ntx_diffctrl = 12\n",
+        "[gt.quad.226]\nrefclk = { index = 0, pin_p = \"P6\", freq_mhz = 156.25 }\n\n[gt.cage.sfp]\nkind = \"sfp\"\nlanes = [\n  { quad = 226, channel = \"X0Y10\", rx_p = \"T2\", tx_p = \"U4\" },\n  { quad = 226, channel = \"X0Y9\", rx_p = \"V2\", tx_p = \"W4\" },\n]\ntx_diffctrl = 12\ndrive = [{ name = \"tx_disable_b\", pin = \"AL8\", standard = \"LVCMOS18\", value = 1 }]\n",
     )
     .unwrap();
 
@@ -5122,10 +5122,30 @@ fn a_gt_bundle_gets_the_ip_its_pins_and_its_registers() {
         xdc.contains("set_property PACKAGE_PIN V2 [get_ports { i_gt_p1_rx_p }]"),
         "{xdc}"
     );
+    // The cage's control pin, held at its level.
+    assert!(
+        xdc.contains(
+            "set_property -dict { PACKAGE_PIN AL8 IOSTANDARD LVCMOS18 } [get_ports { o_gt_sfp_tx_disable_b }]"
+        ),
+        "{xdc}"
+    );
+    let top = fs::read_to_string(hns.join("src/top.veryl")).unwrap();
+    assert!(
+        top.contains("o_gt_sfp_tx_disable_b: output logic,"),
+        "{top}"
+    );
+    assert!(
+        top.contains("assign o_gt_sfp_tx_disable_b = 1'b1;"),
+        "{top}"
+    );
 
     let wrap = fs::read_to_string(hns.join("syn/hns_gt_226_wrap.v")).unwrap();
     assert!(wrap.contains("module hns_gt_226_wrap ("), "{wrap}");
-    assert!(wrap.contains("IBUFDS_GTE3"), "{wrap}");
+    assert!(wrap.contains("input  wire gtrefclk"), "{wrap}");
+    // The clock buffer is its own module, one per reference clock.
+    let refclk = fs::read_to_string(hns.join("syn/hns_gt_refclk_226.v")).unwrap();
+    assert!(refclk.contains("module hns_gt_refclk_226 ("), "{refclk}");
+    assert!(refclk.contains("IBUFDS_GTE3"), "{refclk}");
     // Channel 0 of the IP is the lower site, p1 (X0Y9).
     assert!(wrap.contains(".gthrxp_in ({p0_rx_p, p1_rx_p})"), "{wrap}");
     assert!(wrap.contains(".txdiffctrl_in ({4'd12, 4'd12})"), "{wrap}");
@@ -5235,14 +5255,22 @@ fn a_gt_bundle_runs_at_the_rate_its_refclk_makes() {
 fn a_gt_bundle_on_a_target_without_gt_is_rejected() {
     let harness = format!("{HARNESS_TOML}\n[bundle.p0]\nbacking = \"gt\"\nlane = \"sfp.0\"\n");
     let dir = fixture(&veryl_toml(), &harness);
+    // The shipped KCU105 without its `[gt]`: a board with GTH, undescribed.
+    let target = dir.path().join("board.toml");
+    let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/targets/targets/xilinx/kcu105/default.toml");
+    let text = fs::read_to_string(shipped).unwrap();
+    let (without, _) = text.split_once("# --- GT").unwrap();
+    fs::write(&target, without).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_veryl-harness"))
-        .args(["gen", "--target", "xilinx/kcu105", "--transport", "jtag"])
+        .args(["gen", "--transport", "jtag", "--target-file"])
+        .arg(&target)
         .current_dir(dir.path())
         .output()
         .unwrap();
     assert_ne!(out.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("has no `[gt]`"), "{stderr}");
+    assert!(stderr.contains("harness::gt::target_has_no_gt"), "{stderr}");
 }
 
 /// A DUT that is a MAC: a register bundle on an MMCM clock, and XGMII in the

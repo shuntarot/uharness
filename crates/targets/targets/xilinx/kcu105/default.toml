@@ -179,3 +179,42 @@ tx_p = ["AC4", "AE4", "AG4", "AH6", "AK6", "AL4", "AM6", "AN4"]
 gt_quad = "GTH_Quad_225"
 # The PCIe hard block, read back the same way.
 block   = "X0Y0"
+
+# --- GT (SFP+) ---
+#
+# Two SFP+ cages on GTH bank 226, from taxi's KCU105 `syn/sfp.xdc`: cage 0 is
+# channel X0Y10 (rx T2, tx U4), cage 1 is X0Y9 (rx V2, tx W4). Each cage is one
+# lane. The PCIe lanes are in banks 224 and 225, so both can be used at once.
+#
+# Reference clock: bank 226 has none wired for the cages. They take
+# MGTREFCLK0 of bank 227 (P6), from the Si570 U32 through the Si53340 U104, so
+# 226 borrows it. The Si570 is programmable; taxi sets nothing over I2C and
+# constrains the clock to 156.25 MHz, which is taken as its power-up value
+# here. `hio gt status` measures it.
+#
+# No polarity inversion (taxi sets none). `tx_diffctrl = 12` in the 4-bit
+# GTHE3 field: taxi passes 16, which a 4-bit field cuts to 0, the smallest
+# swing, so its value is not used.
+#
+# Each cage's TX disable comes from the FPGA, low = disabled (taxi's
+# `sfp_tx_disable_b`: AL8 and D28, LVCMOS18). The harness holds it high
+# (`drive`), as taxi does, so a module sends.
+#
+# **Not run on hardware yet.**
+[gt.quad.227]
+refclk = { index = 0, pin_p = "P6", freq_mhz = 156.25 }
+
+[gt.quad.226]
+refclk_from = 227
+
+[gt.cage.sfp0]
+kind        = "sfp"
+lanes       = [{ quad = 226, channel = "X0Y10", rx_p = "T2", tx_p = "U4" }]
+tx_diffctrl = 12
+drive       = [{ name = "tx_disable_b", pin = "AL8", standard = "LVCMOS18", value = 1 }]
+
+[gt.cage.sfp1]
+kind        = "sfp"
+lanes       = [{ quad = 226, channel = "X0Y9", rx_p = "V2", tx_p = "W4" }]
+tx_diffctrl = 12
+drive       = [{ name = "tx_disable_b", pin = "D28", standard = "LVCMOS18", value = 1 }]
