@@ -298,8 +298,8 @@ block   = "X1Y2"
 # Reference clock: MGTREFCLK0 of bank 231 (W9), from U38. It runs at
 # 156.25 MHz from power-up: a design that sets nothing over I2C links at
 # 10.3125 Gb/s on it. Corundum does not use bank 232's own clocks (from U104
-# and U57) and has QSFP2 borrow bank 231's, so this says the same; a borrowed
-# clock is not built yet, so QSFP2 is refused for now.
+# and U57) and has QSFP2 borrow bank 231's, so this says the same. QSFP2 is
+# generated and synthesized that way, but not run on hardware yet.
 #
 # The cage's control pins (ResetL, LPMode, ModSelL) do reach the FPGA, but
 # the harness does not drive them; a passive DAC needs none of them.

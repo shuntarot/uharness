@@ -107,7 +107,8 @@ module dut_top (
     var tr     : 'tx   logic    ;
 
     inst u_txq: hns::frame_fifo #(
-        DEPTH: DEPTH,
+        DEPTH    : DEPTH,
+        BLOCK_RAM: 1    ,
     ) (
         is_clk     : i_clk   ,
         is_rst     : i_rst   ,
@@ -183,7 +184,8 @@ module dut_top (
     var cr     : 'core logic    ;
 
     inst u_rxq: hns::frame_fifo #(
-        DEPTH: DEPTH,
+        DEPTH    : DEPTH,
+        BLOCK_RAM: 1    ,
     ) (
         is_clk     : i_rx_clk,
         is_rst     : i_rx_rst,

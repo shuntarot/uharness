@@ -751,7 +751,7 @@ pub fn gt_tcl(plan: &Plan) -> String {
         let master = channels[0];
         let refclk: Vec<String> = channels
             .iter()
-            .map(|c| format!("{c} clk{}", quad.refclk_index))
+            .map(|c| format!("{c} {}", quad.refclk_source()))
             .collect();
         out.push_str(&format!(
             "\n# Quad {}: {}\n",
@@ -841,17 +841,20 @@ pub fn gt_tcl(plan: &Plan) -> String {
 pub fn gt_xdc(plan: &Plan) -> String {
     let mut out = header_tcl();
     out.push_str("#\n# GT pins, from the target description.\n");
-    for quad in &plan.board().gts {
-        let bank = &quad.bank;
-        out.push_str(&format!("\n# Quad {bank}\n"));
+    for quad in crate::gt::refclks(&plan.board().gts) {
+        let r = &quad.refclk_bank;
+        out.push_str(&format!("\n# Reference clock of quad {r}\n"));
         out.push_str(&format!(
-            "set_property PACKAGE_PIN {} [get_ports {{ i_gt_{bank}_refclk_p }}]\n",
+            "set_property PACKAGE_PIN {} [get_ports {{ i_gt_{r}_refclk_p }}]\n",
             quad.refclk_pin_p
         ));
         out.push_str(&format!(
-            "create_clock -period {:.3} -name gt_{bank}_refclk [get_ports {{ i_gt_{bank}_refclk_p }}]\n",
+            "create_clock -period {:.3} -name gt_{r}_refclk [get_ports {{ i_gt_{r}_refclk_p }}]\n",
             1000.0 / quad.refclk_mhz
         ));
+    }
+    for quad in &plan.board().gts {
+        out.push_str(&format!("\n# Quad {}\n", quad.bank));
         for lane in &quad.lanes {
             let b = &lane.bundle;
             out.push_str(&format!(
@@ -864,14 +867,49 @@ pub fn gt_xdc(plan: &Plan) -> String {
             ));
         }
     }
+    if !plan.board().gt_pins.is_empty() {
+        out.push_str("\n# Cage control pins, held at a constant\n");
+        for pin in &plan.board().gt_pins {
+            out.push_str(&format!(
+                "set_property -dict {{ PACKAGE_PIN {} IOSTANDARD {} }} [get_ports {{ {} }}]\n",
+                pin.pin,
+                pin.standard,
+                pin.port()
+            ));
+        }
+    }
     out
 }
 
-/// `hns/syn/hns_gt_<bank>_wrap.v`: the GT IP of one quad with its clock
-/// buffers, with one set of ports per lane.
+/// `hns/syn/hns_gt_refclk_<bank>.v`: the buffer of one GT reference clock.
 ///
-/// Verilog, because it is only primitives and the IP: the reference clock
-/// buffer, the receive clock buffers, and the IP's vectors split per lane.
+/// One per reference clock, not per quad: a quad without its own takes the
+/// clock of a neighbour, and the clock reaches every quad that uses it from
+/// this one buffer.
+pub fn gt_refclk(quad: &crate::gt::QuadPlan) -> String {
+    let mut out = header_tcl().replace('#', "//");
+    out.push_str(&format!(
+        "//\n// The reference clock of quad {}, for the GTs and for counting.\n",
+        quad.refclk_bank
+    ));
+    out.push_str("`default_nettype none\n\n");
+    out.push_str(&format!("module {} (\n", quad.refclk_name()));
+    out.push_str("    input  wire refclk_p,\n    input  wire refclk_n,\n");
+    out.push_str("    // To the GT IPs.\n    output wire gtrefclk,\n");
+    out.push_str("    // In the fabric, for counting.\n    output wire refclk\n);\n\n");
+    // `ODIV2` is the clock undivided (`REFCLK_HROW_CK_SEL = 00`), and a
+    // BUFG_GT takes it to the fabric.
+    out.push_str("    wire refclk_odiv2;\n");
+    out.push_str(&format!("    {} #(\n        .REFCLK_EN_TX_PATH  (1'b0),\n        .REFCLK_HROW_CK_SEL (2'b00),\n        .REFCLK_ICNTL_RX    (2'b00)\n    ) u_refclk (\n        .I     (refclk_p),\n        .IB    (refclk_n),\n        .CEB   (1'b0),\n        .O     (gtrefclk),\n        .ODIV2 (refclk_odiv2)\n    );\n", quad.gt.refclk_buffer()));
+    out.push_str("    BUFG_GT u_refclk_bufg (\n        .CE      (1'b1),\n        .CEMASK  (1'b0),\n        .CLR     (1'b0),\n        .CLRMASK (1'b0),\n        .DIV     (3'd0),\n        .I       (refclk_odiv2),\n        .O       (refclk)\n    );\n\nendmodule\n\n`default_nettype wire\n");
+    out
+}
+
+/// `hns/syn/hns_gt_<bank>_wrap.v`: the GT IP of one quad with its receive
+/// clock buffers, with one set of ports per lane.
+///
+/// Verilog, because it is only primitives and the IP: the receive clock
+/// buffers, and the IP's vectors split per lane.
 /// It follows the IP's own example design. The logic around it is Veryl
 /// (`gt_top_body`).
 pub fn gt_wrap(quad: &crate::gt::QuadPlan) -> String {
@@ -879,22 +917,26 @@ pub fn gt_wrap(quad: &crate::gt::QuadPlan) -> String {
     let n = quad.lanes.len();
     let gt = quad.gt.name();
     let diff_bits = quad.gt.tx_diffctrl_bits();
-    out.push_str("//\n// The GT IP of one quad, its reference clock buffer, and a receive clock\n");
-    out.push_str("// per lane. The IP's per-channel vectors are split into per-lane ports.\n");
+    out.push_str(
+        "//\n// The GT IP of one quad and a receive clock per lane. The IP's per-channel\n",
+    );
+    out.push_str("// vectors are split into per-lane ports.\n");
     out.push_str("`default_nettype none\n\n");
     // Each entry is a declaration with the comment lines that go above it.
     let mut ports: Vec<(Vec<String>, String)> = vec![
-        (vec![], "input  wire refclk_p".into()),
-        (vec![], "input  wire refclk_n".into()),
+        (
+            vec![format!(
+                "The reference clock of quad {}, from its `{}`.",
+                quad.refclk_bank,
+                quad.refclk_name()
+            )],
+            "input  wire gtrefclk".into(),
+        ),
         (
             vec!["The IP's reset controller runs on it; it must run before the GT.".into()],
             "input  wire freerun_clk".into(),
         ),
         (vec![], "input  wire reset_all".into()),
-        (
-            vec!["The reference clock, for counting.".into()],
-            "output wire refclk".into(),
-        ),
         (
             vec!["The transmit user clock of the quad, and when it runs.".into()],
             "output wire tx_clk".into(),
@@ -953,12 +995,6 @@ pub fn gt_wrap(quad: &crate::gt::QuadPlan) -> String {
         out.push_str(&format!("    {decl}{comma}\n"));
     }
     out.push_str(");\n\n");
-
-    // The reference clock. `ODIV2` is the clock undivided
-    // (`REFCLK_HROW_CK_SEL = 00`), and a BUFG_GT takes it to the fabric.
-    out.push_str("    wire gtrefclk;\n    wire refclk_odiv2;\n");
-    out.push_str(&format!("    {} #(\n        .REFCLK_EN_TX_PATH  (1'b0),\n        .REFCLK_HROW_CK_SEL (2'b00),\n        .REFCLK_ICNTL_RX    (2'b00)\n    ) u_refclk (\n        .I     (refclk_p),\n        .IB    (refclk_n),\n        .CEB   (1'b0),\n        .O     (gtrefclk),\n        .ODIV2 (refclk_odiv2)\n    );\n", quad.gt.refclk_buffer()));
-    out.push_str("    BUFG_GT u_refclk_bufg (\n        .CE      (1'b1),\n        .CEMASK  (1'b0),\n        .CLR     (1'b0),\n        .CLRMASK (1'b0),\n        .DIV     (3'd0),\n        .I       (refclk_odiv2),\n        .O       (refclk)\n    );\n\n");
 
     let rev = |f: &dyn Fn(&str) -> String| {
         quad.lanes
@@ -6964,21 +7000,31 @@ fn gt_top_ports(plan: &Plan) -> String {
     let Some(board) = &plan.board else {
         return out;
     };
+    for quad in crate::gt::refclks(&board.gts) {
+        let r = &quad.refclk_bank;
+        out.push_str(&format!("\n    // GT reference clock of quad {r}.\n"));
+        out.push_str(&format!(
+            "    i_gt_{r}_refclk_p: input 'gt_ref_{r} logic,\n"
+        ));
+        out.push_str(&format!(
+            "    i_gt_{r}_refclk_n: input 'gt_ref_{r} logic,\n"
+        ));
+    }
     for quad in &board.gts {
         let q = &quad.bank;
         out.push_str(&format!("\n    // GT quad {q}.\n"));
-        out.push_str(&format!(
-            "    i_gt_{q}_refclk_p: input 'gt_ref_{q} logic,\n"
-        ));
-        out.push_str(&format!(
-            "    i_gt_{q}_refclk_n: input 'gt_ref_{q} logic,\n"
-        ));
         for lane in &quad.lanes {
             let b = &lane.bundle;
             out.push_str(&format!("    i_gt_{b}_rx_p: input 'gt_rx_{b} logic,\n"));
             out.push_str(&format!("    i_gt_{b}_rx_n: input 'gt_rx_{b} logic,\n"));
             out.push_str(&format!("    o_gt_{b}_tx_p: output 'gt_tx_{q} logic,\n"));
             out.push_str(&format!("    o_gt_{b}_tx_n: output 'gt_tx_{q} logic,\n"));
+        }
+    }
+    if !board.gt_pins.is_empty() {
+        out.push_str("\n    // GT cage control pins, held at a constant.\n");
+        for pin in &board.gt_pins {
+            out.push_str(&format!("    {}: output logic,\n", pin.port()));
         }
     }
     out
@@ -7140,13 +7186,47 @@ fn gt_top_body(plan: &Plan, w: &str) -> String {
     let inhibit = crate::regmap::GT_CONTROL_TX_INHIBIT;
     let clear = crate::regmap::GT_CONTROL_PRBS_CLEAR;
     let hold = crate::regmap::GT_CONTROL_RESET;
+    for quad in crate::gt::refclks(&board.gts) {
+        let r = &quad.refclk_bank;
+        out.push_str(&format!(
+            "\n    // GT reference clock of quad {r}: its buffer is in `{}.v`.\n",
+            quad.refclk_name()
+        ));
+        out.push_str(&format!("    var gt_{r}_gtrefclk: 'gt_ref_{r} logic;\n"));
+        out.push_str(&format!("    var gt_{r}_refclk: 'gt_ref_{r} clock;\n"));
+        out.push_str(&format!(
+            "    var gt_{r}_refclk_gray: 'gt_ref_{r} logic<32>;\n"
+        ));
+        out.push_str(&format!("    var gt_{r}_refclk_sync: '{w} logic<32>;\n"));
+        out.push_str(&format!("    var gt_{r}_refclk_count: '{w} logic<32>;\n"));
+        out.push_str(&format!(
+            "    inst u_gt_{r}_refclk: $sv::{} (\n        refclk_p: i_gt_{r}_refclk_p,\n        refclk_n: i_gt_{r}_refclk_n,\n        gtrefclk: gt_{r}_gtrefclk,\n        refclk  : gt_{r}_refclk,\n    );\n",
+            quad.refclk_name()
+        ));
+        // Counted in its own clock. The host takes the frequency from two
+        // reads a known time apart.
+        out.push_str(&format!(
+            "    inst u_gt_{r}_refclk_count: hns::gray_count #(\n        SATURATE: 0,\n    ) (\n        i_clk  : gt_{r}_refclk,\n        i_clear: 0,\n        i_inc  : 1,\n        o_gray : gt_{r}_refclk_gray,\n    );\n"
+        ));
+        out.push_str(&sync_inst(
+            &format!("u_gt_{r}_refclk_sync"),
+            32,
+            &format!("clk_{w}"),
+            &format!("rst_{w}"),
+            &format!("gt_{r}_refclk_gray"),
+            &format!("gt_{r}_refclk_sync"),
+        ));
+        out.push_str(&format!(
+            "    inst u_gt_{r}_refclk_bin: $std::gray_decoder #(\n        WIDTH: 32,\n    ) (\n        i_gray: gt_{r}_refclk_sync,\n        o_bin : gt_{r}_refclk_count,\n    );\n"
+        ));
+    }
     for quad in &board.gts {
         let q = &quad.bank;
+        let r = &quad.refclk_bank;
         out.push_str(&format!(
             "\n    // GT quad {q}: the IP and its clocks are in `{}.v`.\n",
             quad.wrap_name()
         ));
-        out.push_str(&format!("    var gt_{q}_refclk: 'gt_ref_{q} clock;\n"));
         // The IP hands its reset's done flags out in the user clocks, not in
         // the free-running one: TX in the quad's, RX in the first lane's.
         let first = &quad.lanes[0].bundle;
@@ -7154,11 +7234,6 @@ fn gt_top_body(plan: &Plan, w: &str) -> String {
         out.push_str(&format!("    var gt_{q}_rx_done: 'gt_rx_{first} logic;\n"));
         out.push_str(&format!("    var gt_{q}_done: '{w} logic<2>;\n"));
         out.push_str(&format!("    var gt_{q}_reset: '{w} logic;\n"));
-        out.push_str(&format!(
-            "    var gt_{q}_refclk_gray: 'gt_ref_{q} logic<32>;\n"
-        ));
-        out.push_str(&format!("    var gt_{q}_refclk_sync: '{w} logic<32>;\n"));
-        out.push_str(&format!("    var gt_{q}_refclk_count: '{w} logic<32>;\n"));
         for lane in &quad.lanes {
             let b = &lane.bundle;
             // Not in any clock: it goes through `u_gt_<b>_stat_sync`.
@@ -7197,11 +7272,9 @@ fn gt_top_body(plan: &Plan, w: &str) -> String {
             "        inst u_gt_{q}: $sv::{} (\n",
             quad.wrap_name()
         ));
-        out.push_str(&format!("            refclk_p   : i_gt_{q}_refclk_p,\n"));
-        out.push_str(&format!("            refclk_n   : i_gt_{q}_refclk_n,\n"));
+        out.push_str(&format!("            gtrefclk   : gt_{r}_gtrefclk,\n"));
         out.push_str(&format!("            freerun_clk: clk_{w},\n"));
         out.push_str(&format!("            reset_all  : gt_{q}_reset,\n"));
-        out.push_str(&format!("            refclk     : gt_{q}_refclk,\n"));
         out.push_str(&format!("            tx_clk     : gt_{q}_tx_clk,\n"));
         out.push_str(&format!("            tx_active  : gt_{q}_tx_active,\n"));
         out.push_str(&format!("            tx_done    : gt_{q}_tx_done,\n"));
@@ -7238,23 +7311,6 @@ fn gt_top_body(plan: &Plan, w: &str) -> String {
             &format!("rst_{w}"),
             &format!("{{gt_{q}_rx_done, gt_{q}_tx_done}}"),
             &format!("gt_{q}_done"),
-        ));
-
-        // The reference clock, counted in its own clock. The host takes the
-        // frequency from two reads a known time apart.
-        out.push_str(&format!(
-            "    inst u_gt_{q}_refclk_count: hns::gray_count #(\n        SATURATE: 0,\n    ) (\n        i_clk  : gt_{q}_refclk,\n        i_clear: 0,\n        i_inc  : 1,\n        o_gray : gt_{q}_refclk_gray,\n    );\n"
-        ));
-        out.push_str(&sync_inst(
-            &format!("u_gt_{q}_refclk_sync"),
-            32,
-            &format!("clk_{w}"),
-            &format!("rst_{w}"),
-            &format!("gt_{q}_refclk_gray"),
-            &format!("gt_{q}_refclk_sync"),
-        ));
-        out.push_str(&format!(
-            "    inst u_gt_{q}_refclk_bin: $std::gray_decoder #(\n        WIDTH: 32,\n    ) (\n        i_gray: gt_{q}_refclk_sync,\n        o_bin : gt_{q}_refclk_count,\n    );\n"
         ));
 
         for lane in &quad.lanes {
@@ -7313,7 +7369,17 @@ fn gt_top_body(plan: &Plan, w: &str) -> String {
             out.push_str(&format!(
                 "    assign t_{b}_status = {{1'b0, gt_{b}_stat, gt_{q}_done}};\n"
             ));
-            out.push_str(&format!("    assign t_{b}_refclk = gt_{q}_refclk_count;\n"));
+            out.push_str(&format!("    assign t_{b}_refclk = gt_{r}_refclk_count;\n"));
+        }
+    }
+    if !board.gt_pins.is_empty() {
+        out.push_str("\n    // GT cage control pins, from the target description.\n");
+        for pin in &board.gt_pins {
+            out.push_str(&format!(
+                "    assign {} = 1'b{};\n",
+                pin.port(),
+                u8::from(pin.value)
+            ));
         }
     }
     out
@@ -8299,10 +8365,13 @@ pub fn sync_instances(plan: &Plan) -> Vec<(String, String, f64)> {
     }
     // The GTs (`gt_top_body`): counts and status to the window clock, the
     // host's settings into the GT's clocks.
+    for quad in plan.board.iter().flat_map(|b| crate::gt::refclks(&b.gts)) {
+        let r = &quad.refclk_bank;
+        out.push(std_sync(format!("u_gt_{r}_refclk_sync"), 1000.0 / host_mhz));
+    }
     for quad in plan.board.iter().flat_map(|b| &b.gts) {
         let q = &quad.bank;
         let user_ns = 1000.0 / quad.user_clock_mhz();
-        out.push(std_sync(format!("u_gt_{q}_refclk_sync"), 1000.0 / host_mhz));
         out.push(std_sync(format!("u_gt_{q}_done_sync"), 1000.0 / host_mhz));
         for lane in &quad.lanes {
             let b = &lane.bundle;
@@ -8563,7 +8632,7 @@ pub fn synth_tcl(plan: &Plan) -> String {
         out.push_str(
             "# The GT wrappers. The generator writes them; veryl build does not see them.\n",
         );
-        out.push_str("foreach f [glob -nocomplain {hns_gt_*_wrap.v}] { read_verilog $f }\n\n");
+        out.push_str("foreach f [glob -nocomplain {hns_gt_*.v}] { read_verilog $f }\n\n");
     }
 
     out.push_str("# RTL comes from the filelist veryl build writes. Never list files by hand.\n");

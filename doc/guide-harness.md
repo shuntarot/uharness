@@ -122,7 +122,7 @@ Sizes accept a suffix: `4k`, `256M` (1024-based). `depth`, `aperture`,
 | `host_mem` | the host's memory, over PCIe | works; request / response or AXI4, one bundle |
 | `host_irq` | the DUT's interrupt line, sent to the host as INTA (PCIe) | works; one 1-bit output, at most one bundle |
 | `pcie_flr` | the host's Function Level Reset, handed to the DUT (PCIe) | works; one 1-bit input, optionally one 1-bit done output |
-| `gt` | a GT lane of the board (10GBASE-R line rate), driven from the host | [XGMII with `pcs`](#xgmii-to-the-dut-pcs), otherwise no DUT ports; AMD UltraScale GTH and Virtex UltraScale+ GTY (`xilinx/vcu118`: `qsfp1.0`-`qsfp1.3`) |
+| `gt` | a GT lane of the board (10GBASE-R line rate), driven from the host | [XGMII with `pcs`](#xgmii-to-the-dut-pcs), otherwise no DUT ports; GTH on AMD UltraScale, GTY on UltraScale+ |
 
 #### contract — how refined the port is
 
@@ -622,7 +622,9 @@ line_gbps = 10.0          # optional; 10.3125 when left out
 ```
 
 The lane comes from the target description, which says where the board's GTs
-are. None of the shipped boards has a `[gt]` yet; add one with
+are. `xilinx/vcu118` (`qsfp1.0` to `qsfp1.3`, `qsfp2.0` to `qsfp2.3`),
+`xilinx/kcu105` (`sfp0.0`, `sfp1.0`) and `alibaba/as02mc04` (`sfp0.0`,
+`sfp1.0`) have a `[gt]`; for another board, add one with
 `--target-patch`:
 
 ```toml
@@ -636,10 +638,19 @@ lanes = [
   { quad = 226, channel = "X0Y8", rx_p = "T2", tx_p = "U4" },   # lane 0
 ]
 tx_diffctrl = 12                    # TXDIFFCTRL: the board's swing
+# optional: control pins held at a constant while a lane of the cage is used
+drive = [{ name = "tx_disable_b", pin = "AL8", standard = "LVCMOS18", value = 1 }]
 ```
 
+`drive` makes a top port `o_gt_<cage>_<name>` and holds it at `value`, for
+a cage pin that must sit at one level for the module to send (an SFP's TX
+disable, a QSFP's reset).
+
 A quad without a reference clock of its own names the one it borrows:
-`refclk_from = <bank>`. The harness makes one GT IP per quad; its free-running
+`refclk_from = <bank>`, a quad at most two above or below it whose clock is
+its own. Several quads may share one clock. On Kintex and Zynq UltraScale+, where the device
+decides whether a quad is GTH or GTY, the quad says which: `type = "gty"`.
+GTH on UltraScale and GTY on UltraScale+ are built. The harness makes one GT IP per quad; its free-running
 clock is the window clock. The quad's PLL makes the line rate as reference
 clock × N / M (N from 16 to 160, M from 1 to 4, 9.8 to 16.375 Gb/s), so the
 reference clock decides which rates there are: 156.25 MHz makes 10.3125 Gb/s,

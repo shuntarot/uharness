@@ -5,10 +5,9 @@
 //! The harness builds one GT IP per quad, so the lanes are grouped by quad
 //! here.
 //!
-//! GTH (UltraScale) and GTY (Virtex UltraScale+) are built, at line rates
-//! the quad PLL makes with a whole divider (9.8 to 16.375 Gb/s), with each
-//! quad on its own reference clock. Everything else is refused with the
-//! reason.
+//! GTH on UltraScale and GTY on UltraScale+ are built, at line rates the
+//! quad PLL makes with a whole divider (9.8 to 16.375 Gb/s), with each quad
+//! on its own reference clock. Everything else is refused with the reason.
 
 use miette::Diagnostic;
 use thiserror::Error;
@@ -58,14 +57,15 @@ fn nearest_rate(line_gbps: f64, refclk_mhz: f64) -> Option<f64> {
     qpll(rate, refclk_mhz).map(|_| rate)
 }
 
-/// The GT types, by device family. The GT IP names the type in its preset.
-///
-/// Only families with one GT type are listed. Kintex and Zynq UltraScale+
-/// have both GTH and GTY quads, so the type would depend on the quad.
-const GT_FAMILIES: &[(&str, GtType)] = &[
-    ("virtexu", GtType::Gth),
-    ("kintexu", GtType::Gth),
-    ("virtexuplus", GtType::Gty),
+/// The families with GTs, whether they are UltraScale+, and the GT type a
+/// quad has when the target does not say (`None`: it must say). Kintex and
+/// Zynq UltraScale+ have devices with GTH, with GTY, or with both.
+const GT_FAMILIES: &[(&str, bool, Option<GtType>)] = &[
+    ("virtexu", false, Some(GtType::Gth)),
+    ("kintexu", false, Some(GtType::Gth)),
+    ("virtexuplus", true, Some(GtType::Gty)),
+    ("kintexuplus", true, None),
+    ("zynquplus", true, None),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +109,12 @@ pub struct QuadPlan {
     /// The bank number, as the target writes it (`226`).
     pub bank: String,
     pub gt: GtType,
-    /// `0` or `1`: which `MGTREFCLK` input of the quad.
+    /// The bank whose pins carry the reference clock: this one, or the one
+    /// `refclk_from` names.
+    pub refclk_bank: String,
+    /// How many quads up (+) or down (-) the reference clock comes from.
+    pub refclk_offset: i32,
+    /// `0` or `1`: which `MGTREFCLK` input of `refclk_bank`.
     pub refclk_index: u32,
     pub refclk_pin_p: String,
     pub refclk_mhz: f64,
@@ -145,10 +150,36 @@ impl QuadPlan {
         user_clock_mhz(self.line_gbps)
     }
 
-    /// The wrapper around the IP and its clock buffers.
+    /// The wrapper around the IP and its receive clock buffers.
     pub fn wrap_name(&self) -> String {
         format!("hns_gt_{}_wrap", self.bank)
     }
+
+    /// The module of the reference clock buffer this quad uses.
+    pub fn refclk_name(&self) -> String {
+        format!("hns_gt_refclk_{}", self.refclk_bank)
+    }
+
+    /// How the GT IP names the reference clock of a channel: `clk1`, or
+    /// `clk1+1` for the one of the quad above.
+    pub fn refclk_source(&self) -> String {
+        match self.refclk_offset {
+            0 => format!("clk{}", self.refclk_index),
+            n => format!("clk{}{n:+}", self.refclk_index),
+        }
+    }
+}
+
+/// The reference clocks the quads use, one per bank, each by the first quad
+/// that uses it.
+pub fn refclks(quads: &[QuadPlan]) -> Vec<&QuadPlan> {
+    let mut seen: Vec<&QuadPlan> = Vec::new();
+    for quad in quads {
+        if !seen.iter().any(|q| q.refclk_bank == quad.refclk_bank) {
+            seen.push(quad);
+        }
+    }
+    seen
 }
 
 #[derive(Debug, Error, Diagnostic)]
@@ -166,10 +197,47 @@ pub enum GtError {
     #[diagnostic(
         code(harness::gt::family_unsupported),
         help(
-            "Only GTH (UltraScale: `virtexu`, `kintexu`) and GTY (`virtexuplus`) are built so far. The GT IP and its ports differ by GT type, so another one is not guessed. Kintex and Zynq UltraScale+ have both types, so the type cannot come from the family."
+            "Only GTH on UltraScale (`virtexu`, `kintexu`) and GTY on UltraScale+ (`virtexuplus`, `kintexuplus`, `zynquplus`) are built so far. The GT IP and its ports differ by GT type, so another one is not guessed."
         )
     )]
     FamilyUnsupported { bundle: String, family: String },
+
+    #[error("target `{target}`: `[gt.quad.{bank}]` does not say its GT type")]
+    #[diagnostic(
+        code(harness::gt::gt_type_missing),
+        help(
+            "On `{family}` the device decides whether a quad is GTH or GTY, and some devices have both, so it is not guessed. Add `type = \"gty\"` or `type = \"gth\"` to `[gt.quad.{bank}]`, from the device's datasheet or the quad name Vivado shows (`GTY_Quad_{bank}`)."
+        )
+    )]
+    GtTypeMissing {
+        target: String,
+        bank: String,
+        family: String,
+    },
+
+    #[error("target `{target}`: `[gt.quad.{bank}]` type = \"{value}\" is not `gth` or `gty`")]
+    #[diagnostic(
+        code(harness::gt::gt_type_unknown),
+        help("Write `type = \"gth\"` or `type = \"gty\"`, as Vivado names the quad.")
+    )]
+    GtTypeUnknown {
+        target: String,
+        bank: String,
+        value: String,
+    },
+
+    #[error("[bundle.{bundle}] is in quad {bank}, a {gt} quad, which is not built yet")]
+    #[diagnostic(
+        code(harness::gt::gt_type_not_built),
+        help(
+            "Only GTHE3 (UltraScale) and GTYE4 (UltraScale+) are built so far. The other types take other IP settings and primitives, so they are not guessed. Use a lane in another quad."
+        )
+    )]
+    GtTypeNotBuilt {
+        bundle: String,
+        bank: String,
+        gt: String,
+    },
 
     #[error("[bundle.{bundle}] lane = \"{lane}\" is not `<cage>.<lane>`")]
     #[diagnostic(
@@ -280,18 +348,50 @@ pub enum GtError {
     },
 
     #[error(
-        "[bundle.{bundle}] is in quad {bank}, which borrows its reference clock from quad {from}"
+        "target `{target}`: `[gt.quad.{bank}]` borrows the reference clock of quad {from}, which is not within two quads of it"
     )]
     #[diagnostic(
-        code(harness::gt::borrowed_refclk_not_built),
+        code(harness::gt::refclk_from_too_far),
         help(
-            "A quad without its own reference clock is not built yet: the GT IP has to be told where the clock comes from, and that is not done. Use a lane in a quad with its own `refclk`."
+            "A GT quad can use the reference clock of a quad at most two above or below it in the same column. Name such a quad in `refclk_from`, or a lane in a quad with its own `refclk`."
         )
     )]
-    BorrowedRefclkNotBuilt {
-        bundle: String,
+    RefclkFromTooFar {
+        target: String,
         bank: String,
         from: String,
+    },
+
+    #[error(
+        "target `{target}`: `[gt.quad.{bank}]` borrows the reference clock of quad {from}, which has no `refclk` of its own"
+    )]
+    #[diagnostic(
+        code(harness::gt::refclk_from_has_none),
+        help(
+            "A reference clock is passed on only once: name the quad whose pins carry it. Add `[gt.quad.{from}] refclk = {{ index, pin_p, freq_mhz }}` if it has one, or point `refclk_from` at the quad that does."
+        )
+    )]
+    RefclkFromHasNone {
+        target: String,
+        bank: String,
+        from: String,
+    },
+
+    #[error(
+        "target `{target}`: `[gt.quad.{bank}] refclk_from = {from}`, but the channels say quad {from} is {sites} quads away, not {banks}"
+    )]
+    #[diagnostic(
+        code(harness::gt::refclk_from_disagrees),
+        help(
+            "The GT IP is told how many quads up or down the clock comes from. It is taken from the bank numbers, and here the channel sites of the two quads disagree with them. Check the banks and channels in the target description against the device."
+        )
+    )]
+    RefclkFromDisagrees {
+        target: String,
+        bank: String,
+        from: String,
+        banks: i64,
+        sites: i64,
     },
 
     #[error("target `{target}`: `[gt.quad.{bank}]` has neither `refclk` nor `refclk_from`")]
@@ -362,6 +462,141 @@ pub enum GtError {
         gt_quad: String,
         quads: String,
     },
+
+    #[error("target `{target}`: entry {index} of `[gt.cage.{cage}] drive` lacks {missing}")]
+    #[diagnostic(
+        code(harness::gt::drive_incomplete),
+        help(
+            "Each entry needs `name` (it names the top's port), `pin`, `standard` (the I/O standard, such as `LVCMOS18`) and `value` (0 or 1). They come from the schematic."
+        )
+    )]
+    DriveIncomplete {
+        target: String,
+        cage: String,
+        index: usize,
+        missing: String,
+    },
+
+    #[error("target `{target}`: `[gt.cage.{cage}] drive` name `{name}` cannot name a port")]
+    #[diagnostic(
+        code(harness::gt::drive_name),
+        help(
+            "The top's port is `o_gt_{cage}_<name>`, so the name takes lowercase letters, digits and `_`, starts with a letter, and is used once in the cage."
+        )
+    )]
+    DriveName {
+        target: String,
+        cage: String,
+        name: String,
+    },
+
+    #[error("target `{target}`: `[gt.cage.{cage}] drive` `{name}` has value = {value}")]
+    #[diagnostic(
+        code(harness::gt::drive_value),
+        help("The pin is held at a constant level, so the value is 0 or 1.")
+    )]
+    DriveValue {
+        target: String,
+        cage: String,
+        name: String,
+        value: i64,
+    },
+}
+
+/// A control pin of a cage that the harness holds at a constant
+/// (`[gt.cage.<name>] drive`), such as an SFP's TX disable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CagePin {
+    pub cage: String,
+    pub name: String,
+    pub pin: String,
+    pub standard: String,
+    pub value: bool,
+}
+
+impl CagePin {
+    /// The top's output port.
+    pub fn port(&self) -> String {
+        format!("o_gt_{}_{}", self.cage, self.name)
+    }
+}
+
+/// The control pins of the cages the `gt` bundles use, each cage once. A
+/// cage no bundle uses keeps its pins free. Call it after `resolve`, which
+/// checks the lanes.
+pub fn cage_pins(manifest: &Manifest, target: &Target) -> Result<Vec<CagePin>, GtError> {
+    let Some(board) = hns_targets::gt(target) else {
+        return Ok(Vec::new());
+    };
+    let mut used: Vec<&str> = manifest
+        .bundle
+        .values()
+        .filter(|b| b.backing == Backing::Gt)
+        .filter_map(|b| b.lane.as_deref())
+        .filter_map(|lane| lane.split_once('.').map(|(cage, _)| cage))
+        .collect();
+    used.sort_unstable();
+    used.dedup();
+    let mut pins: Vec<CagePin> = Vec::new();
+    for cage_name in used {
+        let Some(cage) = board.cages.get(cage_name) else {
+            continue;
+        };
+        for (index, drive) in cage.drive.iter().enumerate() {
+            let (Some(name), Some(pin), Some(standard), Some(value)) =
+                (&drive.name, &drive.pin, &drive.standard, drive.value)
+            else {
+                let missing: Vec<&str> = [
+                    ("name", drive.name.is_none()),
+                    ("pin", drive.pin.is_none()),
+                    ("standard", drive.standard.is_none()),
+                    ("value", drive.value.is_none()),
+                ]
+                .iter()
+                .filter(|(_, absent)| *absent)
+                .map(|(key, _)| *key)
+                .collect();
+                return Err(GtError::DriveIncomplete {
+                    target: target.name.clone(),
+                    cage: cage_name.to_string(),
+                    index,
+                    missing: missing.join(", "),
+                });
+            };
+            let well_formed = name.starts_with(|c: char| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            let twice = pins.iter().any(|p| p.cage == cage_name && &p.name == name);
+            if !well_formed || twice {
+                return Err(GtError::DriveName {
+                    target: target.name.clone(),
+                    cage: cage_name.to_string(),
+                    name: name.clone(),
+                });
+            }
+            let value = match value {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(GtError::DriveValue {
+                        target: target.name.clone(),
+                        cage: cage_name.to_string(),
+                        name: name.clone(),
+                        value,
+                    });
+                }
+            };
+            pins.push(CagePin {
+                cage: cage_name.to_string(),
+                name: name.clone(),
+                pin: pin.clone(),
+                standard: standard.clone(),
+                value,
+            });
+        }
+    }
+    Ok(pins)
 }
 
 /// The GT bundles, checked against the target and grouped by quad (lowest
@@ -387,10 +622,10 @@ pub fn resolve(manifest: &Manifest, target: &Target, pcie: bool) -> Result<Vec<Q
     };
 
     let family = &target.head.device.family;
-    let Some(gt_type) = GT_FAMILIES
+    let Some((plus, family_type)) = GT_FAMILIES
         .iter()
-        .find(|(f, _)| f == family)
-        .map(|(_, t)| *t)
+        .find(|(f, _, _)| f == family)
+        .map(|(_, plus, t)| (*plus, *t))
     else {
         return Err(GtError::FamilyUnsupported {
             bundle: (*first).clone(),
@@ -479,6 +714,39 @@ pub fn resolve(manifest: &Manifest, target: &Target, pcie: bool) -> Result<Vec<Q
                     .join(", "),
             });
         }
+        let bank = described.quad.clone().expect("checked above");
+        let Some(quad) = board.quads.get(&bank) else {
+            return Err(GtError::QuadNotDescribed {
+                target: target.name.clone(),
+                lane: lane.clone(),
+                bank,
+            });
+        };
+        let gt_type = match quad.gt_type.as_deref() {
+            None => family_type.ok_or_else(|| GtError::GtTypeMissing {
+                target: target.name.clone(),
+                bank: bank.clone(),
+                family: family.clone(),
+            })?,
+            Some(value) => match (value, plus) {
+                ("gth", false) => GtType::Gth,
+                ("gty", true) => GtType::Gty,
+                ("gth" | "gty", _) => {
+                    return Err(GtError::GtTypeNotBuilt {
+                        bundle: bundle.clone(),
+                        bank,
+                        gt: format!("{}E{}", value.to_uppercase(), if plus { 4 } else { 3 }),
+                    });
+                }
+                _ => {
+                    return Err(GtError::GtTypeUnknown {
+                        target: target.name.clone(),
+                        bank,
+                        value: value.to_string(),
+                    });
+                }
+            },
+        };
         let bits = gt_type.tx_diffctrl_bits();
         let Some(tx_diffctrl) = cage.tx_diffctrl else {
             return Err(GtError::TxDiffctrlMissing {
@@ -497,22 +765,53 @@ pub fn resolve(manifest: &Manifest, target: &Target, pcie: bool) -> Result<Vec<Q
             });
         }
 
-        let bank = described.quad.clone().expect("checked above");
-        let Some(quad) = board.quads.get(&bank) else {
-            return Err(GtError::QuadNotDescribed {
-                target: target.name.clone(),
-                lane: lane.clone(),
-                bank,
-            });
-        };
-        let refclk = match (&quad.refclk, &quad.refclk_from) {
-            (Some(refclk), _) => refclk,
+        let (refclk, refclk_bank, refclk_offset) = match (&quad.refclk, &quad.refclk_from) {
+            (Some(refclk), _) => (refclk, bank.clone(), 0),
             (None, Some(from)) => {
-                return Err(GtError::BorrowedRefclkNotBuilt {
-                    bundle: bundle.clone(),
-                    bank,
+                let far = || GtError::RefclkFromTooFar {
+                    target: target.name.clone(),
+                    bank: bank.clone(),
                     from: from.clone(),
-                });
+                };
+                // Bank numbers go up with the quad's Y in a column, and the IP
+                // counts the quads up (+) or down (-) from the borrower.
+                let offset = match (from.parse::<i64>(), bank.parse::<i64>()) {
+                    (Ok(f), Ok(b)) if f != b && (f - b).abs() <= 2 => f - b,
+                    _ => return Err(far()),
+                };
+                let Some(source) = board.quads.get(from) else {
+                    return Err(far());
+                };
+                let Some(refclk) = &source.refclk else {
+                    return Err(GtError::RefclkFromHasNone {
+                        target: target.name.clone(),
+                        bank: bank.clone(),
+                        from: from.clone(),
+                    });
+                };
+                // Where a lane of the source quad is described, its site must
+                // agree with the bank numbers.
+                let quad_y = |channel: &str| site_y(channel).map(|y| i64::from(y / 4));
+                let mine = described.channel.as_deref().and_then(quad_y);
+                let theirs = board
+                    .cages
+                    .values()
+                    .flat_map(|c| &c.lanes)
+                    .find(|l| l.quad.as_deref() == Some(from.as_str()))
+                    .and_then(|l| l.channel.as_deref())
+                    .and_then(quad_y);
+                if let (Some(mine), Some(theirs)) = (mine, theirs)
+                    && theirs - mine != offset
+                {
+                    return Err(GtError::RefclkFromDisagrees {
+                        target: target.name.clone(),
+                        bank: bank.clone(),
+                        from: from.clone(),
+                        banks: offset,
+                        sites: theirs - mine,
+                    });
+                }
+                (refclk, from.clone(), offset as i32)
             }
             (None, None) => {
                 return Err(GtError::QuadHasNoRefclk {
@@ -592,6 +891,8 @@ pub fn resolve(manifest: &Manifest, target: &Target, pcie: bool) -> Result<Vec<Q
             None => quads.push(QuadPlan {
                 bank,
                 gt: gt_type,
+                refclk_bank,
+                refclk_offset,
                 refclk_index: refclk.index.expect("checked above"),
                 refclk_pin_p: refclk.pin_p.clone().expect("checked above"),
                 refclk_mhz: mhz,
@@ -682,6 +983,10 @@ tx_diffctrl = 12
 [gt.cage.qsfp_b]
 lanes = [{ quad = 224, channel = "X0Y5", rx_p = "M2", tx_p = "M6" }]
 tx_diffctrl = 12
+drive = [
+  { name = "tx_disable_b", pin = "B1", standard = "LVCMOS18", value = 1 },
+  { name = "lpmode", pin = "B2", standard = "LVCMOS18", value = 0 },
+]
 [gt.cage.qsfp_c]
 lanes = [{ quad = 227, channel = "X0Y13", rx_p = "N2", tx_p = "N6" }]
 tx_diffctrl = 12
@@ -770,6 +1075,104 @@ tx_diffctrl = 12
     }
 
     #[test]
+    fn a_quad_borrows_the_reference_clock_of_a_neighbour() {
+        let quads = resolve(
+            &bundles(&[("a", "qsfp_a.0"), ("b", "qsfp_b.0")]),
+            &board(),
+            false,
+        )
+        .unwrap();
+        let b = quads.iter().find(|q| q.bank == "224").unwrap();
+        assert_eq!((b.refclk_bank.as_str(), b.refclk_offset), ("225", 1));
+        assert_eq!((b.refclk_pin_p.as_str(), b.refclk_mhz), ("P10", 156.25));
+        assert_eq!(b.refclk_source(), "clk1+1");
+        assert_eq!(b.refclk_name(), "hns_gt_refclk_225");
+        let a = quads.iter().find(|q| q.bank == "225").unwrap();
+        assert_eq!(a.refclk_source(), "clk1");
+        // One buffer for the two quads.
+        assert_eq!(refclks(&quads).len(), 1);
+
+        let lane_in = |bank: &str, channel: &str, from: &str| {
+            let text = format!(
+                "{HEAD}{GT}[gt.quad.{bank}]\nrefclk_from = {from}\n[gt.cage.x]\nlanes = [{{ quad = {bank}, channel = \"{channel}\", rx_p = \"A2\", tx_p = \"A6\" }}]\ntx_diffctrl = 12\n"
+            );
+            resolve(&bundles(&[("x", "x.0")]), &target_from(&text), false)
+        };
+        // Two quads up is in reach, three is not.
+        assert_eq!(
+            lane_in("223", "X0Y0", "225").unwrap()[0].refclk_source(),
+            "clk1+2"
+        );
+        assert!(matches!(
+            lane_in("228", "X0Y20", "225").unwrap_err(),
+            GtError::RefclkFromTooFar { .. }
+        ));
+        assert!(matches!(
+            lane_in("226", "X0Y12", "230").unwrap_err(),
+            GtError::RefclkFromTooFar { .. }
+        ));
+        // 224 borrows too: a clock is passed on once.
+        assert!(matches!(
+            lane_in("223", "X0Y0", "224").unwrap_err(),
+            GtError::RefclkFromHasNone { .. }
+        ));
+        // Bank 226 is one above 225, but X0Y16 is two quads above X0Y8.
+        assert!(matches!(
+            lane_in("226", "X0Y16", "225").unwrap_err(),
+            GtError::RefclkFromDisagrees {
+                banks: -1,
+                sites: -2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_cage_in_use_holds_its_control_pins() {
+        let pins = cage_pins(&bundles(&[("b", "qsfp_b.0")]), &board()).unwrap();
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].port(), "o_gt_qsfp_b_tx_disable_b");
+        assert_eq!((pins[0].pin.as_str(), pins[0].value), ("B1", true));
+        assert_eq!((pins[1].name.as_str(), pins[1].value), ("lpmode", false));
+        // A cage no bundle uses keeps its pins free.
+        assert!(
+            cage_pins(&bundles(&[("a", "qsfp_a.0")]), &board())
+                .unwrap()
+                .is_empty()
+        );
+
+        let drive = |entry: &str| {
+            let text = format!(
+                "{HEAD}{}",
+                GT.replace(
+                    "  { name = \"lpmode\", pin = \"B2\", standard = \"LVCMOS18\", value = 0 },\n",
+                    &format!("  {entry},\n"),
+                )
+            );
+            cage_pins(&bundles(&[("b", "qsfp_b.0")]), &target_from(&text))
+        };
+        assert!(matches!(
+            drive("{ name = \"lpmode\", pin = \"B2\", value = 0 }").unwrap_err(),
+            GtError::DriveIncomplete { missing, .. } if missing == "standard"
+        ));
+        assert!(matches!(
+            drive("{ name = \"LPMode\", pin = \"B2\", standard = \"LVCMOS18\", value = 0 }")
+                .unwrap_err(),
+            GtError::DriveName { .. }
+        ));
+        assert!(matches!(
+            drive("{ name = \"tx_disable_b\", pin = \"B2\", standard = \"LVCMOS18\", value = 0 }")
+                .unwrap_err(),
+            GtError::DriveName { .. }
+        ));
+        assert!(matches!(
+            drive("{ name = \"lpmode\", pin = \"B2\", standard = \"LVCMOS18\", value = 2 }")
+                .unwrap_err(),
+            GtError::DriveValue { value: 2, .. }
+        ));
+    }
+
+    #[test]
     fn no_gt_bundle_needs_nothing_from_the_target() {
         let target = target_from(HEAD);
         assert!(resolve(&bundles(&[]), &target, false).unwrap().is_empty());
@@ -800,16 +1203,12 @@ tx_diffctrl = 12
             err(&[("p", "qsfp_a.0"), ("q", "qsfp_a.0")], &board()),
             GtError::LaneTwice { .. }
         ));
-        assert!(matches!(
-            err(&[("p", "qsfp_b.0")], &board()),
-            GtError::BorrowedRefclkNotBuilt { .. }
-        ));
         // Bank 227 is described at 100 MHz here.
         assert!(matches!(
             err(&[("p", "qsfp_c.0")], &board()),
             GtError::RefclkRate { .. }
         ));
-        let other = target_from(&format!("{}{GT}", HEAD.replace("virtexu", "kintexuplus")));
+        let other = target_from(&format!("{}{GT}", HEAD.replace("virtexu", "artix7")));
         assert!(matches!(
             err(&[("p", "qsfp_a.0")], &other),
             GtError::FamilyUnsupported { .. }
@@ -873,6 +1272,43 @@ tx_diffctrl = 12
             )
             .unwrap_err(),
             GtError::TxDiffctrlTooWide { max: 31, .. }
+        ));
+    }
+
+    #[test]
+    fn where_the_family_does_not_decide_the_target_states_the_type() {
+        let kintex = |quad_type: &str| {
+            target_from(&format!(
+                "{}{}",
+                HEAD.replace("virtexu", "kintexuplus"),
+                GT.replacen("[gt.quad.225]\n", &format!("[gt.quad.225]\n{quad_type}"), 1)
+            ))
+        };
+        let lane = bundles(&[("p", "qsfp_a.0")]);
+        assert!(matches!(
+            resolve(&lane, &kintex(""), false).unwrap_err(),
+            GtError::GtTypeMissing { .. }
+        ));
+        let quads = resolve(&lane, &kintex("type = \"gty\"\n"), false).unwrap();
+        assert_eq!(quads[0].gt, GtType::Gty);
+        // GTHE4 and GTYE3 are other IP settings: not guessed from the ones built.
+        let Err(GtError::GtTypeNotBuilt { gt, .. }) =
+            resolve(&lane, &kintex("type = \"gth\"\n"), false)
+        else {
+            panic!("GTH on UltraScale+ is not built");
+        };
+        assert_eq!(gt, "GTHE4");
+        let ultrascale_gty = target_from(&format!(
+            "{HEAD}{}",
+            GT.replacen("[gt.quad.225]\n", "[gt.quad.225]\ntype = \"gty\"\n", 1)
+        ));
+        assert!(matches!(
+            resolve(&lane, &ultrascale_gty, false).unwrap_err(),
+            GtError::GtTypeNotBuilt { .. }
+        ));
+        assert!(matches!(
+            resolve(&lane, &kintex("type = \"gtx\"\n"), false).unwrap_err(),
+            GtError::GtTypeUnknown { .. }
         ));
     }
 
