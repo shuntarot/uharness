@@ -290,6 +290,26 @@ enum Cmd {
         values: Vec<u64>,
     },
 
+    /// Wait until a register, or a word of a region, holds a value.
+    ///
+    /// `wait <register> <value>` or `wait <region> <offset> <value>`. With
+    /// --mask only the bits set in the mask are compared: `wait status 0 --mask
+    /// 0x4` waits until bit 2 is clear. When --timeout runs out, it fails with
+    /// the last value read, which also stops a procedure file.
+    Wait {
+        /// Register name, region name, or a byte offset like 0x08.
+        who: String,
+        /// The value to wait for. For a region, the offset comes first.
+        #[arg(required = true, num_args = 1..=2, value_parser = parse_u64)]
+        values: Vec<u64>,
+        /// Compare only these bits. All 32 by default.
+        #[arg(long, value_parser = parse_u64)]
+        mask: Option<u64>,
+        /// Give up after this many seconds. Without it, wait until Ctrl-C.
+        #[arg(long, value_name = "SECONDS", value_parser = parse_seconds)]
+        timeout: Option<std::time::Duration>,
+    },
+
     /// Read every register in the map and print them.
     Dump,
 
@@ -515,6 +535,12 @@ enum Cmd {
     #[command(subcommand)]
     Count(CountCmd),
 
+    /// Drive the GTs of `gt` bundles: loopback, PRBS, reset.
+    ///
+    /// Without bundle names, a command acts on every `gt` bundle.
+    #[command(subcommand)]
+    Gt(GtCmd),
+
     /// Hand host memory to a `host_mem` bundle (PCIe).
     ///
     /// It works in a procedure file or at the prompt, which hold the page.
@@ -706,6 +732,397 @@ enum CountCmd {
         #[arg(long, value_name = "NAME=VALUE", requires = "append")]
         tag: Vec<String>,
     },
+}
+
+/// `hio gt`: the GTs of `gt` bundles.
+#[derive(Subcommand)]
+enum GtCmd {
+    /// Print each lane's state, its PRBS errors, and its reference clock.
+    ///
+    /// The reference clock frequency comes from two reads of its count about
+    /// half a second apart, timed by this machine. The `±` says how far the
+    /// time of each read could be off.
+    Status { bundles: Vec<String> },
+    /// Loop the lane back inside the GT, or stop.
+    ///
+    /// `near-pma` returns what the lane sends to its own receiver before the
+    /// pins, so nothing outside the FPGA is needed.
+    Loopback {
+        mode: GtLoopback,
+        bundles: Vec<String>,
+    },
+    /// Send and check a PRBS (7, 9, 15, 23 or 31), or `off`.
+    ///
+    /// The error count starts again from 0.
+    Prbs {
+        /// 7, 9, 15, 23, 31, or off.
+        #[arg(value_parser = parse_prbs)]
+        pattern: u32,
+        bundles: Vec<String>,
+    },
+    /// Hold the transmitter quiet (`on`), or let it send (`off`).
+    Inhibit {
+        /// on or off.
+        #[arg(value_parser = parse_on_off, action = clap::ArgAction::Set)]
+        state: bool,
+        bundles: Vec<String>,
+    },
+    /// Set the error counts to 0: the PRBS errors, and the PCS's bad blocks.
+    Clear { bundles: Vec<String> },
+    /// Reset the GTs, and wait until they are out of reset.
+    ///
+    /// Every lane of a bundle's quad is reset with it: the GT IP has one
+    /// reset per quad.
+    Reset { bundles: Vec<String> },
+}
+
+/// The GT's `LOOPBACK` modes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+enum GtLoopback {
+    Off,
+    NearPcs,
+    NearPma,
+    FarPma,
+    FarPcs,
+}
+
+impl GtLoopback {
+    /// The GT's `LOOPBACK` code.
+    fn code(self) -> u32 {
+        match self {
+            GtLoopback::Off => 0,
+            GtLoopback::NearPcs => 1,
+            GtLoopback::NearPma => 2,
+            GtLoopback::FarPma => 4,
+            GtLoopback::FarPcs => 6,
+        }
+    }
+
+    fn of_code(code: u32) -> String {
+        match code {
+            0 => "off".into(),
+            1 => "near-pcs".into(),
+            2 => "near-pma".into(),
+            4 => "far-pma".into(),
+            6 => "far-pcs".into(),
+            other => format!("code {other}"),
+        }
+    }
+}
+
+/// The PRBS patterns of the GT, by the length of their register, and their
+/// `TXPRBSSEL` / `RXPRBSSEL` codes.
+const GT_PRBS: [(u32, u32); 5] = [(7, 1), (9, 2), (15, 3), (23, 4), (31, 5)];
+
+/// `7` .. `31` or `off`, to the GT's PRBS code.
+fn parse_prbs(text: &str) -> Result<u32, String> {
+    if text == "off" {
+        return Ok(0);
+    }
+    let length = text.strip_prefix("prbs").unwrap_or(text);
+    GT_PRBS
+        .iter()
+        .find(|(n, _)| length.parse() == Ok(*n))
+        .map(|(_, code)| *code)
+        .ok_or_else(|| format!("`{text}` is not a PRBS: give 7, 9, 15, 23, 31 or off."))
+}
+
+fn parse_on_off(text: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("`{text}`: give on or off.")),
+    }
+}
+
+/// `hio gt`.
+fn gt(bus: &mut Bus, map: &RegisterMap, cmd: &GtCmd) -> Result<(), String> {
+    use hns_regs::gt::*;
+
+    let (GtCmd::Status { bundles }
+    | GtCmd::Loopback { bundles, .. }
+    | GtCmd::Prbs { bundles, .. }
+    | GtCmd::Inhibit { bundles, .. }
+    | GtCmd::Clear { bundles }
+    | GtCmd::Reset { bundles }) = cmd;
+    // Only a `gt` has a `prbs_err` register.
+    let all: Vec<&str> = map
+        .registers
+        .iter()
+        .filter(|r| r.role.as_deref() == Some("prbs_err"))
+        .filter_map(|r| r.bundle.as_deref())
+        .collect();
+    if all.is_empty() {
+        return Err(
+            "this design has no GT: no bundle in Harness.toml has `backing = \"gt\"`.".to_string(),
+        );
+    }
+    let names: Vec<&str> = if bundles.is_empty() {
+        all.clone()
+    } else {
+        let mut names = Vec::new();
+        for name in bundles {
+            if !all.contains(&name.as_str()) {
+                return Err(format!(
+                    "`{name}` is not a GT bundle. GT bundles here: {}.",
+                    all.join(", ")
+                ));
+            }
+            names.push(name.as_str());
+        }
+        names
+    };
+    let reg = |name: &str, role: &str| -> Result<u32, String> {
+        role_of(map, name, role)
+            .map(|r| r.offset as u32)
+            .ok_or_else(|| {
+                format!("regs.json has no `{name}_{role}`. Regenerate it with this veryl-harness.")
+            })
+    };
+    let field = |value: u32, (low, width): (u32, u32)| (value >> low) & ((1 << width) - 1);
+    let set_field = |value: u32, (low, width): (u32, u32), to: u32| {
+        let mask = ((1 << width) - 1) << low;
+        (value & !mask) | ((to << low) & mask)
+    };
+    let bit = |value: u32, at: u32| (value >> at) & 1 == 1;
+    let set_bit = |value: u32, at: u32, on: bool| {
+        if on {
+            value | (1 << at)
+        } else {
+            value & !(1 << at)
+        }
+    };
+
+    // Reads every named bundle's control register.
+    let controls = |bus: &mut Bus| -> Result<Vec<(u32, u32)>, String> {
+        let mut b = Batch::new();
+        let mut at = Vec::new();
+        for name in &names {
+            let offset = reg(name, "control")?;
+            at.push((offset, b.read(offset)));
+        }
+        let got = bus.run(&b)?;
+        Ok(at.into_iter().map(|(offset, h)| (offset, got[h])).collect())
+    };
+    // Writes each control register changed by `change`.
+    let update = |bus: &mut Bus,
+                  current: &[(u32, u32)],
+                  change: &dyn Fn(u32) -> u32|
+     -> Result<Vec<(u32, u32)>, String> {
+        let mut b = Batch::new();
+        let mut next = Vec::new();
+        for &(offset, value) in current {
+            let value = change(value);
+            b.write(offset, value);
+            next.push((offset, value));
+        }
+        bus.run(&b)?;
+        Ok(next)
+    };
+    // Raises a bit, then lowers it: the harness holds while it is 1.
+    let pulse = |bus: &mut Bus, current: &[(u32, u32)], at: u32| -> Result<(), String> {
+        let raised = update(bus, current, &|v| set_bit(v, at, true))?;
+        update(bus, &raised, &|v| set_bit(v, at, false))?;
+        Ok(())
+    };
+    // Resets the GTs of the named bundles (the whole quad of each) and waits
+    // until they are out of reset. The IP takes a few milliseconds to bring
+    // the PLL and the lanes back.
+    let reset = |bus: &mut Bus, current: &[(u32, u32)]| -> Result<(), String> {
+        pulse(bus, current, CONTROL_RESET)?;
+        let started = std::time::Instant::now();
+        let ready = (1 << STATUS_TX_DONE) | (1 << STATUS_RX_DONE);
+        loop {
+            let mut b = Batch::new();
+            let mut handles = Vec::new();
+            for name in &names {
+                handles.push(b.read(reg(name, "status")?));
+            }
+            let got = bus.run(&b)?;
+            let waiting: Vec<&str> = names
+                .iter()
+                .zip(&handles)
+                .filter(|(_, h)| got[**h] & ready != ready)
+                .map(|(name, _)| *name)
+                .collect();
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            if started.elapsed() > std::time::Duration::from_secs(1) {
+                return Err(format!(
+                    "{}: still in reset after 1 s. Is the reference clock there? \
+                     `hio gt status` shows it.",
+                    waiting.join(", ")
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    match cmd {
+        GtCmd::Status { .. } => {
+            let mut b = Batch::new();
+            let mut handles = Vec::new();
+            for name in &names {
+                // Only a bundle with a PCS has `pcs_err`.
+                let pcs = role_of(map, name, "pcs_err").map(|r| b.read(r.offset as u32));
+                handles.push((
+                    b.read(reg(name, "control")?),
+                    b.read(reg(name, "status")?),
+                    b.read(reg(name, "prbs_err")?),
+                    pcs,
+                ));
+            }
+            let got = bus.run(&b)?;
+            let refclk = refclk_mhz(bus, &names, &reg)?;
+            for (i, name) in names.iter().enumerate() {
+                let (control, status, errors) =
+                    (got[handles[i].0], got[handles[i].1], got[handles[i].2]);
+                let pcs_errors = handles[i].3.map(|h| got[h]);
+                let yes_no = |at: u32, yes: &str, no: &str| {
+                    if bit(status, at) {
+                        yes.to_string()
+                    } else {
+                        no.to_string()
+                    }
+                };
+                let prbs = field(control, CONTROL_PRBS);
+                println!("{name}");
+                if bit(control, CONTROL_RESET) {
+                    println!("  held in reset by the host");
+                }
+                println!(
+                    "  tx        {}{}",
+                    yes_no(STATUS_TX_DONE, "out of reset", "in reset"),
+                    if bit(control, CONTROL_TX_INHIBIT) {
+                        ", held quiet"
+                    } else {
+                        ""
+                    }
+                );
+                println!(
+                    "  rx        {}, clock {}",
+                    yes_no(STATUS_RX_DONE, "out of reset", "in reset"),
+                    yes_no(STATUS_RX_CLOCK, "runs", "stopped")
+                );
+                println!(
+                    "  power     {}",
+                    yes_no(STATUS_POWER_GOOD, "good", "not good")
+                );
+                println!(
+                    "  loopback  {}",
+                    GtLoopback::of_code(field(control, CONTROL_LOOPBACK))
+                );
+                match GT_PRBS.iter().find(|(_, code)| *code == prbs) {
+                    None if prbs == 0 => println!("  prbs      off"),
+                    None => println!("  prbs      code {prbs}"),
+                    Some((length, _)) => println!(
+                        "  prbs      PRBS-{length}, {}, {errors} error cycles",
+                        yes_no(STATUS_PRBS_LOCKED, "locked", "not locked")
+                    ),
+                }
+                if let Some(pcs_errors) = pcs_errors {
+                    println!(
+                        "  pcs       {}{}, {pcs_errors} bad blocks",
+                        yes_no(STATUS_BLOCK_LOCK, "block lock", "no block lock"),
+                        if bit(status, STATUS_HI_BER) {
+                            ", high error rate"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                match refclk[i] {
+                    (mhz, _) if mhz < 0.001 => println!("  refclk    not running"),
+                    (mhz, err) => println!("  refclk    {mhz:.3} MHz (± {err:.3} MHz)"),
+                }
+            }
+            Ok(())
+        }
+        GtCmd::Loopback { mode, .. } => {
+            let current = controls(bus)?;
+            let current = update(bus, &current, &|v| {
+                set_field(v, CONTROL_LOOPBACK, mode.code())
+            })?;
+            // The receiver does not always find the new path by itself:
+            // measured, a lane lost its PRBS lock until the GT was reset.
+            reset(bus, &current)?;
+            println!(
+                "{}: loopback {}; reset",
+                names.join(", "),
+                GtLoopback::of_code(mode.code())
+            );
+            Ok(())
+        }
+        GtCmd::Prbs { pattern, .. } => {
+            let current = controls(bus)?;
+            let current = update(bus, &current, &|v| set_field(v, CONTROL_PRBS, *pattern))?;
+            // The checker counts errors until it locks onto the pattern.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            pulse(bus, &current, CONTROL_PRBS_CLEAR)?;
+            let what = GT_PRBS
+                .iter()
+                .find(|(_, code)| code == pattern)
+                .map_or("off".to_string(), |(length, _)| format!("PRBS-{length}"));
+            println!("{}: prbs {what}; errors cleared", names.join(", "));
+            Ok(())
+        }
+        GtCmd::Inhibit { state, .. } => {
+            let current = controls(bus)?;
+            update(bus, &current, &|v| set_bit(v, CONTROL_TX_INHIBIT, *state))?;
+            let what = if *state { "held quiet" } else { "sending" };
+            println!("{}: tx {what}", names.join(", "));
+            Ok(())
+        }
+        GtCmd::Clear { .. } => {
+            let current = controls(bus)?;
+            pulse(bus, &current, CONTROL_PRBS_CLEAR)?;
+            println!("{}: errors cleared", names.join(", "));
+            Ok(())
+        }
+        GtCmd::Reset { .. } => {
+            let current = controls(bus)?;
+            reset(bus, &current)?;
+            println!("{}: reset; out of reset again", names.join(", "));
+            Ok(())
+        }
+    }
+}
+
+/// Each bundle's reference clock in MHz, with how far off it may be.
+///
+/// Reads every count twice, half a second apart. A read's time is taken
+/// halfway through it; the read's own length bounds the error.
+fn refclk_mhz(
+    bus: &mut Bus,
+    names: &[&str],
+    reg: &dyn Fn(&str, &str) -> Result<u32, String>,
+) -> Result<Vec<(f64, f64)>, String> {
+    let mut b = Batch::new();
+    let mut handles = Vec::new();
+    for name in names {
+        handles.push(b.read(reg(name, "refclk")?));
+    }
+    let origin = std::time::Instant::now();
+    let sample = |bus: &mut Bus| -> Result<(Vec<u32>, f64, f64), String> {
+        let before = std::time::Instant::now();
+        let got = bus.run(&b)?;
+        let took = before.elapsed().as_secs_f64();
+        let at = before.duration_since(origin).as_secs_f64() + took / 2.0;
+        Ok((handles.iter().map(|h| got[*h]).collect(), at, took))
+    };
+    let (first, t0, d0) = sample(bus)?;
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (second, t1, d1) = sample(bus)?;
+    let gate = t1 - t0;
+    Ok(first
+        .iter()
+        .zip(&second)
+        .map(|(a, b)| {
+            let mhz = f64::from(b.wrapping_sub(*a)) / gate / 1e6;
+            (mhz, mhz * (d0 + d1) / 2.0 / gate)
+        })
+        .collect())
 }
 
 /// The harts a `count` halts.
@@ -1430,12 +1847,19 @@ fn run_step(
         Cmd::Id => id(bus, map),
         Cmd::Read { who, at, words } => do_read(bus, map, &who, at, words),
         Cmd::Write { who, values } => do_write(bus, map, &who, &values),
+        Cmd::Wait {
+            who,
+            values,
+            mask,
+            timeout,
+        } => do_wait(bus, map, &who, &values, mask, timeout),
         Cmd::Dump => dump(bus, map),
         Cmd::Reset { hold, release } => reset(bus, map, hold, release),
         Cmd::Check => unreachable!("refused by parse_step"),
         Cmd::Drain { bundle, max, text } => drain(bus, map, &bundle, max, text),
         Cmd::Trace(cmd) => trace(bus, map, &cmd),
         Cmd::Count(cmd) => count(bus, map, &cmd),
+        Cmd::Gt(cmd) => gt(bus, map, &cmd),
         Cmd::Hostmem(cmd) => match pages {
             Some(pages) => hostmem(cli, bus, map, pages, &cmd),
             None => Err(
@@ -2937,11 +3361,18 @@ fn run_cli(mut cli: Cli) -> Result<(), String> {
         Cmd::Id => id(&mut bus, &map),
         Cmd::Read { who, at, words } => do_read(&mut bus, &map, &who, at, words),
         Cmd::Write { who, values } => do_write(&mut bus, &map, &who, &values),
+        Cmd::Wait {
+            who,
+            values,
+            mask,
+            timeout,
+        } => do_wait(&mut bus, &map, &who, &values, mask, timeout),
         Cmd::Dump => dump(&mut bus, &map),
         Cmd::Reset { hold, release } => reset(&mut bus, &map, hold, release),
         Cmd::Drain { bundle, max, text } => drain(&mut bus, &map, &bundle, max, text),
         Cmd::Trace(ref cmd) => trace(&mut bus, &map, cmd),
         Cmd::Count(ref cmd) => count(&mut bus, &map, cmd),
+        Cmd::Gt(ref cmd) => gt(&mut bus, &map, cmd),
         Cmd::Memtest {
             ref bundle,
             base,
@@ -5876,6 +6307,79 @@ fn do_read(
     let words = read_reg(bus, map, who)?;
     println!("{}", show(&words));
     Ok(())
+}
+
+/// The body of `wait`. Shared the same way as `do_read`.
+fn do_wait(
+    bus: &mut Bus,
+    map: &RegisterMap,
+    who: &str,
+    values: &[u64],
+    mask: Option<u64>,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), String> {
+    let word = |what: &str, v: u64| {
+        u32::try_from(v).map_err(|_| {
+            format!("the {what} {v:#x} is wider than 32 bits; `wait` compares one word.")
+        })
+    };
+    let mut what = format!("`{who}`");
+    let (addr, want) = if let Some(region) = map.region(who) {
+        let [at, want] = values else {
+            return Err(format!(
+                "`{who}` is a region, so `wait` needs an offset and a value: \
+                 `hio wait {who} 0x0 0x1`."
+            ));
+        };
+        not_held(bus, map, region)?;
+        hns_host::region::span(region, *at, 1)?;
+        let (page, addr, _) = hns_host::region::pages(region, *at, 1)
+            .into_iter()
+            .next()
+            .expect("span checked one word");
+        // The page stays set for this master, so the reads below see it.
+        let mut b = hns_host::region::batch(region);
+        hns_host::region::set_page(&mut b, map, region, page, bus.master())?;
+        bus.run(&b)?;
+        what = format!("`{who}` at {at:#x}");
+        (addr, word("value", *want)?)
+    } else {
+        let [want] = values else {
+            return Err(format!(
+                "`{who}` is a register, so `wait` takes a value and no offset: \
+                 `hio wait {who} 0x1`. Only regions take an offset. This map has {}.",
+                region_list(map)
+            ));
+        };
+        if words_of(map, who) != 1 {
+            return Err(format!(
+                "`{who}` is {} words wide; `wait` compares one word. \
+                 Wait on a one-word register.",
+                words_of(map, who)
+            ));
+        }
+        (offset_of(map, who)?, word("value", *want)?)
+    };
+    let mask = word("mask", mask.unwrap_or(0xffff_ffff))?;
+    if want & !mask != 0 {
+        return Err(format!(
+            "the value {want:#x} has bits outside the mask {mask:#x}, so it can never match."
+        ));
+    }
+    let waited = bus.wait_for(
+        addr,
+        mask,
+        want,
+        timeout.unwrap_or(std::time::Duration::MAX),
+    )?;
+    if waited.matched {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} did not reach {want:#x} (mask {mask:#x}) within {:.3} s; it reads {:#x}.",
+        waited.elapsed.as_secs_f64(),
+        waited.value
+    ))
 }
 
 /// The body of `write`. Shared the same way as `do_read`.
@@ -11638,20 +12142,9 @@ fn per_cycle(count: u64, cycles: u64) -> String {
     }
 }
 
-/// Reads a 64-bit register that may be counting: the high word, the low,
-/// then the high again, until the high word holds still.
+/// Reads a 64-bit register that may be counting.
 fn read_live_u64(bus: &mut Bus, offset: u32) -> Result<u64, String> {
-    for _ in 0..4 {
-        let mut b = Batch::new();
-        let hi = b.read(offset + 4);
-        let lo = b.read(offset);
-        let again = b.read(offset + 4);
-        let got = bus.run(&b)?;
-        if got[hi] == got[again] {
-            return Ok((u64::from(got[hi]) << 32) | u64::from(got[lo]));
-        }
-    }
-    Err("a 64-bit count kept carrying into its high word while it was read".to_string())
+    Ok(bus.read_split(offset, offset + 4)?)
 }
 
 fn trace(bus: &mut Bus, map: &RegisterMap, cmd: &TraceCmd) -> Result<(), String> {
@@ -11923,6 +12416,26 @@ fn size_note(r: &hns_regs::Register, words: &[u32]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_prbs_is_named_by_its_length() {
+        use super::parse_prbs;
+        assert_eq!(parse_prbs("31"), Ok(5));
+        assert_eq!(parse_prbs("prbs7"), Ok(1));
+        assert_eq!(parse_prbs("off"), Ok(0));
+        let err = parse_prbs("11").unwrap_err();
+        assert!(err.contains("7, 9, 15, 23, 31 or off"), "{err}");
+    }
+
+    #[test]
+    fn a_loopback_mode_round_trips_through_its_code() {
+        use super::GtLoopback;
+        use clap::ValueEnum;
+        for mode in GtLoopback::value_variants() {
+            let name = mode.to_possible_value().unwrap().get_name().to_string();
+            assert_eq!(GtLoopback::of_code(mode.code()), name);
+        }
+    }
+
     use super::*;
     use clap::CommandFactory;
 

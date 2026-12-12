@@ -75,6 +75,7 @@ Each one in `examples/hw/` is a project with a `Harness.toml` and a
 | `dram` | the same master on the board's DDR (`dram`) |
 | `dma` | a small DMA engine that copies within a memory; `Harness.dram.toml` puts it on the board's DDR |
 | `rocket` | a rocket-chip RISC-V core running a program from DRAM |
+| `eth` | Ethernet frames through a 10GBASE-R lane: a MAC on the harness's PCS (needs a board with `[gt]`) |
 
 ## Install
 

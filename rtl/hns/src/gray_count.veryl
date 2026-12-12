@@ -1,0 +1,50 @@
+/// A count kept in one clock domain and read in another.
+///
+/// The count leaves in Gray code from a flip-flop, so one step changes one
+/// bit, and the other domain can take it through a 2-stage per-bit
+/// synchronizer and decode it there.
+///
+/// It has no reset: it counts a clock that may run before the harness is out
+/// of reset, or never stop (a GT's reference clock), and a reset in that
+/// domain would itself need a crossing. `i_clear` holds it at 0 instead. In
+/// the FPGA the flip-flops start at 0.
+pub module gray_count #(
+    /// Width of the count. Narrow only in tests, to reach the end.
+    param W: u32 = 32,
+    /// 1: stop at the largest value, so an error count never wraps back to
+    /// looking clean. 0: wrap, for a count that only differences are taken
+    /// of, such as the cycles of a clock.
+    param SATURATE: bit = 1,
+) (
+    i_clk: input clock,
+
+    /// Holds the count at 0 while high. Synchronous to `i_clk`.
+    i_clear: input logic,
+    /// Count one in this cycle. Taken into a flip-flop first, so the source
+    /// can be far away.
+    i_inc: input logic,
+
+    o_gray: output logic<W>,
+) {
+    var inc  : logic   ;
+    var clear: logic   ;
+    var count: logic<W>;
+    var gray : logic<W>;
+
+    let next: logic<W> = count + 1;
+    let full: logic    = SATURATE && count == '1;
+
+    always_ff {
+        inc   = i_inc;
+        clear = i_clear;
+        if clear {
+            count = 0;
+            gray  = 0;
+        } else if inc && !full {
+            count = next;
+            gray  = next ^ (next >> 1);
+        }
+    }
+
+    assign o_gray = gray;
+}

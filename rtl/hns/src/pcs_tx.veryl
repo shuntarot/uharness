@@ -1,0 +1,58 @@
+/// The transmit half of a 10GBASE-R PCS for a GT without a gearbox: XGMII in,
+/// 64-bit words for the GT out.
+///
+/// The XGMII side runs on the GT's clock, at the line rate over 64 (161.13
+/// MHz for 10.3125 Gb/s). Its word is taken when `o_ready` is high, which is
+/// 32 cycles out of 33; in the 33rd the word must stay as it is. A MAC with
+/// nothing to send gives idles.
+pub module pcs_tx (
+    i_clk: input clock,
+    i_rst: input reset,
+
+    i_txd  : input  logic<64>,
+    i_txc  : input  logic<8> ,
+    o_ready: output logic    ,
+
+    /// To the GT's transmit data, bit 0 first on the wire.
+    o_data: output logic<64>,
+) {
+    // The encoded word waiting for the gearbox. It starts as an idle block.
+    var coded: logic<66>;
+    var enc  : logic<66>;
+    var scr  : logic<64>;
+    var take : logic    ;
+
+    inst u_enc: pcs_encode (
+        i_txd  : i_txd,
+        i_txc  : i_txc,
+        o_block: enc  ,
+    );
+
+    inst u_scr: pcs_scrambler #(
+        DESCRAMBLE: 0,
+    ) (
+        i_clk : i_clk      ,
+        i_rst : i_rst      ,
+        i_en  : take       ,
+        i_data: coded[65:2],
+        o_data: scr        ,
+    );
+
+    inst u_gear: pcs_tx_gearbox (
+        i_clk  : i_clk            ,
+        i_rst  : i_rst            ,
+        i_block: {scr, coded[1:0]},
+        o_take : take             ,
+        o_data : o_data           ,
+    );
+
+    always_ff {
+        if_reset {
+            coded = {56'h0, 8'h1e, 2'b01};
+        } else if take {
+            coded = enc;
+        }
+    }
+
+    assign o_ready = take;
+}

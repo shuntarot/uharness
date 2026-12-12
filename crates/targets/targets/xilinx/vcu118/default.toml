@@ -287,3 +287,50 @@ tx_p = ["Y7", "AB7", "AD7", "AF7", "AH7", "AK7", "AM7", "AN5"]
 gt_quad = "GTY_Quad_227"
 # The PCIe hard block, read back the same way.
 block   = "X1Y2"
+
+# --- GT (QSFP28) ---
+#
+# Two QSFP28 cages on GTY banks 231 (QSFP1) and 232 (QSFP2). Lane N of a cage
+# is channel N of its bank: QSFP1 lanes 0-3 = X1Y48-X1Y51, QSFP2 lanes 0-3 =
+# X1Y52-X1Y55. The pins are from the Vivado board files, as reproduced in
+# Corundum's VCU118 constraints (`fpga/mqnic/VCU118/fpga_25g/fpga.xdc`).
+#
+# Reference clock: MGTREFCLK0 of bank 231 (W9), from U38. It runs at
+# 156.25 MHz from power-up: a design that sets nothing over I2C links at
+# 10.3125 Gb/s on it. Corundum does not use bank 232's own clocks (from U104
+# and U57) and has QSFP2 borrow bank 231's, so this says the same; a borrowed
+# clock is not built yet, so QSFP2 is refused for now.
+#
+# The cage's control pins (ResetL, LPMode, ModSelL) do reach the FPGA, but
+# the harness does not drive them; a passive DAC needs none of them.
+# `tx_diffctrl = 16` in the 5-bit GTYE4 field, as Corundum sets it.
+#
+# **Confirmed on hardware** (2026-12-12, two boards cabled QSFP1 to QSFP1 with
+# a direct cable): the reference clock measures 156.25 MHz (`hio gt status`),
+# 10GBASE-R frames in near-end loopback, and block lock and frames both ways
+# between the boards, with no errors.
+[gt.quad.231]
+refclk = { index = 0, pin_p = "W9", freq_mhz = 156.25 }
+
+[gt.quad.232]
+refclk_from = 231
+
+[gt.cage.qsfp1]
+kind        = "qsfp"
+lanes       = [
+  { quad = 231, channel = "X1Y48", rx_p = "Y2", tx_p = "V7" },
+  { quad = 231, channel = "X1Y49", rx_p = "W4", tx_p = "T7" },
+  { quad = 231, channel = "X1Y50", rx_p = "V2", tx_p = "P7" },
+  { quad = 231, channel = "X1Y51", rx_p = "U4", tx_p = "M7" },
+]
+tx_diffctrl = 16
+
+[gt.cage.qsfp2]
+kind        = "qsfp"
+lanes       = [
+  { quad = 232, channel = "X1Y52", rx_p = "T2", tx_p = "L5" },
+  { quad = 232, channel = "X1Y53", rx_p = "R4", tx_p = "K7" },
+  { quad = 232, channel = "X1Y54", rx_p = "P2", tx_p = "J5" },
+  { quad = 232, channel = "X1Y55", rx_p = "M2", tx_p = "H7" },
+]
+tx_diffctrl = 16

@@ -1,0 +1,46 @@
+/// An event count kept in one clock and read in another.
+///
+/// The count is kept in binary in the source clock and copied to a Gray-coded
+/// flip-flop, so one step changes one bit. The reader takes it through a
+/// 2-stage synchronizer per bit and decodes it. It wraps at 2^32: read it
+/// before and after, and take the difference.
+module cross_count (
+    is_clk  : input  's clock    ,
+    is_rst  : input  's reset    ,
+    is_inc  : input  's logic    ,
+    id_clk  : input  'd clock    ,
+    id_rst  : input  'd reset    ,
+    od_count: output 'd logic<32>,
+) {
+    var count : 's logic<32>;
+    var gray  : 's logic<32>;
+    var gray_d: 'd logic<32>;
+
+    always_ff (is_clk, is_rst) {
+        if_reset {
+            count = 0;
+            gray  = 0;
+        } else {
+            count = count + {31'b0, is_inc};
+            gray  = count ^ (count >> 1);
+        }
+    }
+
+    unsafe (cdc) {
+        inst u_sync: $std::synchronizer_basic #(
+            WIDTH: 32,
+        ) (
+            i_clk: id_clk,
+            i_rst: id_rst,
+            i_d  : gray  ,
+            o_d  : gray_d,
+        );
+    }
+
+    inst u_bin: $std::gray_decoder #(
+        WIDTH: 32,
+    ) (
+        i_gray: gray_d  ,
+        o_bin : od_count,
+    );
+}

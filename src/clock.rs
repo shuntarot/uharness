@@ -39,11 +39,15 @@ pub struct ClockPlan {
     /// The MMCM outputs. Each one is one `CLKOUT` of `clk_wiz`.
     pub outputs: Vec<ClockOutput>,
 
-    /// DUT reset port -> the clock output (`ident`) whose reset it gets.
+    /// DUT reset port -> the clock (`ident` of an output or a GT clock) whose
+    /// reset it gets.
     ///
     /// A reset belongs to one clock. If the clock cannot be decided, this is an
     /// error; it is never inferred.
     pub resets: Vec<(String, String)>,
+
+    /// DUT clock ports driven by a GT (`from = "<bundle>.tx"`), not the MMCM.
+    pub gt: Vec<GtClock>,
 
     /// A board clock source that the memory controller takes directly.
     ///
@@ -70,6 +74,36 @@ impl ClockPlan {
             .iter()
             .find(|output| output.ident == self.window)
             .expect("`window` names one of `outputs`")
+    }
+}
+
+/// A GT clock that drives DUT clock ports.
+#[derive(Debug, PartialEq)]
+pub struct GtClock {
+    /// The DUT ports it drives, all in one domain.
+    pub ports: Vec<String>,
+    /// The `gt` bundle.
+    pub bundle: String,
+    /// The transmit clock (of the bundle's quad) or the bundle's receive clock.
+    pub side: GtSide,
+    /// The DUT domain, as `'name`, or `-` for none.
+    pub domain: String,
+    /// The name in the generated RTL: `gt_tx_<bundle>` or `gt_rx_<bundle>`.
+    pub ident: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GtSide {
+    Tx,
+    Rx,
+}
+
+impl GtSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GtSide::Tx => "tx",
+            GtSide::Rx => "rx",
+        }
     }
 }
 
@@ -117,10 +151,84 @@ pub enum ClockError {
     #[diagnostic(
         code(harness::clock::missing_frequency),
         help(
-            "The harness makes this clock with an MMCM, and there is no default frequency. State it:\n\n    [clock.{port}]\n    freq_mhz = 100"
+            "The harness makes this clock with an MMCM, and there is no default frequency. State it:\n\n    [clock.{port}]\n    freq_mhz = 100\n\nFor a clock from a GT, name it instead: `from = \"<bundle>.tx\"` or `\"<bundle>.rx\"`."
         )
     )]
     MissingFrequency { port: String },
+
+    #[error("[clock.{port}] has both `freq_mhz` and `from`")]
+    #[diagnostic(
+        code(harness::clock::frequency_and_from),
+        help(
+            "`from` takes the clock from a GT, which sets the frequency itself. Keep one: `freq_mhz` for a clock from the MMCM, `from` for a GT clock."
+        )
+    )]
+    FrequencyAndFrom { port: String },
+
+    #[error("[clock.{port}] has from = \"{from}\", which is not a GT clock")]
+    #[diagnostic(
+        code(harness::clock::bad_from),
+        help(
+            "{why}\n\n`from` names a `gt` bundle with `pcs` and one of its clocks:\n\n    [clock.{port}]\n    from = \"<bundle>.tx\"   # or \"<bundle>.rx\"\n\nGT bundles with `pcs`: {bundles}"
+        )
+    )]
+    BadFrom {
+        port: String,
+        from: String,
+        why: String,
+        bundles: String,
+    },
+
+    #[error("clock domain `{domain}` takes two clocks: {first} and {second}")]
+    #[diagnostic(
+        code(harness::clock::domain_source_conflict),
+        help(
+            "{ports}\n\nPorts in one clock domain must share one clock. A GT clock and an MMCM clock, or two GT clocks, are different clocks. Separate the domains in the DUT."
+        )
+    )]
+    DomainSourceConflict {
+        domain: String,
+        first: String,
+        second: String,
+        ports: String,
+    },
+
+    #[error("no DUT clock port takes `{bundle}.{side}`")]
+    #[diagnostic(
+        code(harness::clock::gt_clock_unused),
+        help(
+            "The DUT receives a PCS bundle's XGMII in the GT's own clocks: the transmit side in `{bundle}.tx`, the receive side in `{bundle}.rx`. Give the DUT a clock port for it:\n\n    [clock.<port>]\n    from = \"{bundle}.{side}\""
+        )
+    )]
+    GtClockUnused { bundle: String, side: &'static str },
+
+    #[error(
+        "`{port}` of bundle `{bundle}` is in domain `{have}`, but `{role}` runs in `{bundle}.{side}`"
+    )]
+    #[diagnostic(
+        code(harness::clock::gt_port_domain),
+        help(
+            "The clock port `{clock}` takes `{bundle}.{side}` and is in `{want}`. Put `{port}` in that domain too, e.g. `{port}: input {want} logic<..>`. Without it the harness cannot tell that the DUT samples the port on the GT's clock."
+        )
+    )]
+    GtPortDomain {
+        bundle: String,
+        port: String,
+        role: &'static str,
+        side: &'static str,
+        clock: String,
+        have: String,
+        want: String,
+    },
+
+    #[error("the DUT's clocks all come from GTs")]
+    #[diagnostic(
+        code(harness::clock::no_window_clock),
+        help(
+            "The harness runs its registers on an MMCM clock: a GT clock stops when the link or the reference clock does, and the host could not see why. Give the DUT a clock port with `freq_mhz`, and keep its other bundles in that clock's domain."
+        )
+    )]
+    NoWindowClock,
 
     /// The key is a port name, because a single-clock DUT has no domain name
     /// to use (its ports are `'_`).
@@ -208,7 +316,7 @@ pub enum ClockError {
     #[diagnostic(
         code(harness::clock::domain_name_taken),
         help(
-            "The harness names its own clocks `'sys` (the board), `'mig` (the memory controller) and `'pcie` (the PCIe block), and calls clocks without a domain `c0`, `c1`, ... Rename the domain in the DUT, for example `'core`."
+            "The harness names its own clocks `'sys` (the board), `'mig` (the memory controller), `'pcie` (the PCIe block) and `'gt_...` (the GTs), and calls clocks without a domain `c0`, `c1`, ... Rename the domain in the DUT, for example `'core`."
         )
     )]
     DomainNameTaken { domain: String },
@@ -301,9 +409,11 @@ pub enum ClockError {
 ///
 /// `sys` is the board clock, `mig` the memory controller, and `pcie` the PCIe
 /// hard block (see `emit`). `migsys` / `migref` name the controller clocks.
-/// `c<n>` names a clock without a domain.
+/// `c<n>` names a clock without a domain, and `gt_...` the clocks of a GT
+/// (`gt_tx_<bank>`, `gt_rx_<bundle>`, `gt_ref_<bank>`).
 fn is_harness_domain(name: &str) -> bool {
     matches!(name, "sys" | "mig" | "pcie" | "migsys" | "migref")
+        || name.starts_with("gt_")
         || name
             .strip_prefix('c')
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
@@ -421,36 +531,116 @@ pub fn resolve(
         }
     }
 
-    // 2. Every clock port must have a frequency. There is no default.
+    // 2. Every clock port must have a frequency or a GT clock. There is no
+    //    default.
+    let mut sources: BTreeMap<&str, Source> = BTreeMap::new();
     for port in &clock_ports {
         let Some(clock) = manifest.clock.get(&port.name) else {
             return Err(ClockError::MissingFrequency {
                 port: port.name.clone(),
             });
         };
-        // Written as "not greater than 0" so that NaN is rejected too. With
-        // `<= 0.0`, NaN would pass and break the divider math later.
-        if !matches!(
-            clock.freq_mhz.partial_cmp(&0.0),
-            Some(std::cmp::Ordering::Greater)
-        ) {
-            return Err(ClockError::InvalidFrequency {
-                port: port.name.clone(),
-                freq: clock.freq_mhz,
-            });
-        }
+        let source = match (clock.freq_mhz, &clock.from) {
+            (Some(_), Some(_)) => {
+                return Err(ClockError::FrequencyAndFrom {
+                    port: port.name.clone(),
+                });
+            }
+            (None, None) => {
+                return Err(ClockError::MissingFrequency {
+                    port: port.name.clone(),
+                });
+            }
+            (None, Some(from)) => gt_source(manifest, &port.name, from)?,
+            (Some(freq), None) => {
+                // Written as "not greater than 0" so that NaN is rejected too.
+                // With `<= 0.0`, NaN would pass and break the divider math
+                // later.
+                if !matches!(freq.partial_cmp(&0.0), Some(std::cmp::Ordering::Greater)) {
+                    return Err(ClockError::InvalidFrequency {
+                        port: port.name.clone(),
+                        freq,
+                    });
+                }
+                Source::Mmcm(freq)
+            }
+        };
+        sources.insert(port.name.as_str(), source);
     }
 
     // 3. Group by domain. Implicit is not grouped: it means "any", not "same".
+    //    A domain has one source: an MMCM output at one frequency, or one GT
+    //    clock.
     let mut groups: BTreeMap<String, ClockOutput> = BTreeMap::new();
+    let mut gt_groups: BTreeMap<String, GtClock> = BTreeMap::new();
     for port in &clock_ports {
-        let freq = manifest.clock[&port.name].freq_mhz;
         let (key, label) = match port.signals.first().map(|signal| &signal.domain) {
             Some(Domain::Explicit(name)) => (format!("domain:{name}"), format!("'{name}")),
             Some(Domain::Inferred(name)) => (format!("domain:{name}"), format!("'{name}")),
             // Implicit / None: one group per port.
             _ => (format!("port:{}", port.name), "-".to_string()),
         };
+        let source = &sources[port.name.as_str()];
+        let conflict =
+            |first: String, second: String, others: &[String]| ClockError::DomainSourceConflict {
+                domain: label.clone(),
+                first,
+                second,
+                ports: others
+                    .iter()
+                    .map(|other| format!("    {other}: {}", sources[other.as_str()].describe()))
+                    .chain(std::iter::once(format!(
+                        "    {}: {}",
+                        port.name,
+                        source.describe()
+                    )))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+        let freq = match source {
+            Source::Gt { bundle, side } => {
+                if let Some(output) = groups.get(&key) {
+                    return Err(conflict(
+                        sources[output.ports[0].as_str()].describe(),
+                        source.describe(),
+                        &output.ports,
+                    ));
+                }
+                match gt_groups.get_mut(&key) {
+                    Some(gt) if gt.bundle == *bundle && gt.side == *side => {
+                        gt.ports.push(port.name.clone());
+                    }
+                    Some(gt) => {
+                        return Err(conflict(
+                            sources[gt.ports[0].as_str()].describe(),
+                            source.describe(),
+                            &gt.ports,
+                        ));
+                    }
+                    None => {
+                        gt_groups.insert(
+                            key,
+                            GtClock {
+                                ports: vec![port.name.clone()],
+                                bundle: bundle.clone(),
+                                side: *side,
+                                domain: label.clone(),
+                                ident: format!("gt_{}_{bundle}", side.as_str()),
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+            Source::Mmcm(freq) => *freq,
+        };
+        if let Some(gt) = gt_groups.get(&key) {
+            return Err(conflict(
+                sources[gt.ports[0].as_str()].describe(),
+                source.describe(),
+                &gt.ports,
+            ));
+        }
 
         match groups.get_mut(&key) {
             Some(output) => {
@@ -459,7 +649,7 @@ pub fn resolve(
                         .ports
                         .iter()
                         .map(|other| {
-                            format!("    {other} = {} MHz", manifest.clock[other].freq_mhz)
+                            format!("    {other} = {}", sources[other.as_str()].describe())
                         })
                         .chain(std::iter::once(format!("    {} = {freq} MHz", port.name)))
                         .collect::<Vec<_>>()
@@ -485,8 +675,40 @@ pub fn resolve(
         }
     }
 
+    // Every GT clock a PCS bundle has must reach the DUT: its XGMII is in
+    // those clocks.
+    let gt: Vec<GtClock> = gt_groups.into_values().collect();
+    for (name, bundle) in &manifest.bundle {
+        if bundle.backing != crate::manifest::Backing::Gt || bundle.pcs.is_none() {
+            continue;
+        }
+        for side in [GtSide::Tx, GtSide::Rx] {
+            if !gt
+                .iter()
+                .any(|clock| &clock.bundle == name && clock.side == side)
+            {
+                return Err(ClockError::GtClockUnused {
+                    bundle: name.clone(),
+                    side: side.as_str(),
+                });
+            }
+        }
+    }
+    for clock in &gt {
+        if let Some(name) = clock.domain.strip_prefix('\'')
+            && is_harness_domain(name)
+        {
+            return Err(ClockError::DomainNameTaken {
+                domain: name.to_string(),
+            });
+        }
+    }
+
     // Name each output for the RTL: the domain name, or `c<n>`.
     let mut outputs: Vec<ClockOutput> = groups.into_values().collect();
+    if outputs.is_empty() {
+        return Err(ClockError::NoWindowClock);
+    }
     for (index, output) in outputs.iter_mut().enumerate() {
         output.ident = match output.domain.strip_prefix('\'') {
             Some(name) => {
@@ -519,10 +741,12 @@ pub fn resolve(
         let ident = match domain {
             Some(Domain::Explicit(name)) | Some(Domain::Inferred(name)) => outputs
                 .iter()
-                .find(|output| output.domain == format!("'{name}"))
-                .map(|output| output.ident.clone()),
+                .map(|output| (&output.domain, &output.ident))
+                .chain(gt.iter().map(|clock| (&clock.domain, &clock.ident)))
+                .find(|(domain, _)| **domain == format!("'{name}"))
+                .map(|(_, ident)| ident.clone()),
             // A reset without a domain is decided only when there is one clock.
-            _ if outputs.len() == 1 => Some(outputs[0].ident.clone()),
+            _ if outputs.len() == 1 && gt.is_empty() => Some(outputs[0].ident.clone()),
             _ => None,
         };
 
@@ -536,7 +760,9 @@ pub fn resolve(
                     .unwrap_or_else(|| "-".to_string()),
                 clocks: outputs
                     .iter()
-                    .map(|output| format!("    {} ({})", output.domain, output.ports.join(", ")))
+                    .map(|output| (&output.domain, &output.ports))
+                    .chain(gt.iter().map(|clock| (&clock.domain, &clock.ports)))
+                    .map(|(domain, ports)| format!("    {domain} ({})", ports.join(", ")))
                     .collect::<Vec<_>>()
                     .join("\n"),
             });
@@ -547,8 +773,18 @@ pub fn resolve(
     // The window clock is chosen from the DUT clocks, so choose it before the
     // controller clocks are added. The MIG does not make `sys_clk` and `ref_clk`
     // itself (`No Buffer`), so the harness MMCM makes them. They drive no DUT
-    // port, so their `ports` is empty.
-    let window = window_clock(dut, bindings, &outputs)?;
+    // port, so their `ports` is empty. The ports of a PCS bundle run in the
+    // GT's clocks, not the window's, so they do not count.
+    let window_bindings: Vec<&Binding> = bindings
+        .iter()
+        .filter(|binding| {
+            manifest
+                .bundle
+                .get(&binding.bundle)
+                .is_none_or(|b| b.backing != crate::manifest::Backing::Gt)
+        })
+        .collect();
+    let window = window_clock(dut, &window_bindings, &outputs)?;
     outputs.extend(controller_clocks(manifest, target));
 
     Ok(ClockPlan {
@@ -557,8 +793,127 @@ pub fn resolve(
         reset,
         outputs,
         resets,
+        gt,
         window,
     })
+}
+
+/// Where a clock port's clock comes from.
+enum Source {
+    Mmcm(f64),
+    Gt { bundle: String, side: GtSide },
+}
+
+impl Source {
+    fn describe(&self) -> String {
+        match self {
+            Source::Mmcm(freq) => format!("{freq} MHz"),
+            Source::Gt { bundle, side } => format!("from = \"{bundle}.{}\"", side.as_str()),
+        }
+    }
+}
+
+/// Reads `from = "<bundle>.tx"`: the bundle must be a `gt` bundle with a PCS.
+fn gt_source(manifest: &Manifest, port: &str, from: &str) -> Result<Source, ClockError> {
+    let pcs_bundles = || {
+        let names: Vec<&str> = manifest
+            .bundle
+            .iter()
+            .filter(|(_, b)| b.backing == crate::manifest::Backing::Gt && b.pcs.is_some())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    };
+    let bad = |why: String| ClockError::BadFrom {
+        port: port.to_string(),
+        from: from.to_string(),
+        why,
+        bundles: pcs_bundles(),
+    };
+    let Some((bundle, side)) = from.rsplit_once('.') else {
+        return Err(bad("It has no `.tx` or `.rx`.".to_string()));
+    };
+    let side = match side {
+        "tx" => GtSide::Tx,
+        "rx" => GtSide::Rx,
+        other => {
+            return Err(bad(format!(
+                "`{other}` is not a GT clock; a bundle has `tx` and `rx`."
+            )));
+        }
+    };
+    match manifest.bundle.get(bundle) {
+        None => Err(bad(format!("There is no bundle `{bundle}`."))),
+        Some(b) if b.backing != crate::manifest::Backing::Gt => Err(bad(format!(
+            "`{bundle}` is a `{}` bundle, not a `gt` one.",
+            b.backing
+        ))),
+        Some(b) if b.pcs.is_none() => Err(bad(format!(
+            "`{bundle}` has no `pcs`, so no DUT port runs in its clocks."
+        ))),
+        Some(_) => Ok(Source::Gt {
+            bundle: bundle.to_string(),
+            side,
+        }),
+    }
+}
+
+/// Checks that each XGMII port of a PCS bundle is in the domain of the GT
+/// clock it runs in: `txd`, `txc` and `tx_ready` in `<bundle>.tx`, the rest
+/// in `<bundle>.rx`. A port in another domain, or in none, is refused: the
+/// harness cannot otherwise tell that the DUT samples it on that clock.
+pub fn check_gt_domains(
+    dut: &Dut,
+    plan: &ClockPlan,
+    contracts: &[crate::contract::BundleContract],
+) -> Result<(), ClockError> {
+    use crate::manifest::Role;
+    for contract in contracts
+        .iter()
+        .filter(|c| c.contract == crate::manifest::Contract::Xgmii)
+    {
+        for assignment in &contract.roles {
+            let side = match assignment.role {
+                Role::Txd | Role::Txc | Role::TxReady => GtSide::Tx,
+                _ => GtSide::Rx,
+            };
+            let clock = plan
+                .gt
+                .iter()
+                .find(|c| c.bundle == contract.bundle && c.side == side)
+                .expect("clock::resolve requires both GT clocks of a PCS bundle");
+            let have = dut
+                .ports
+                .iter()
+                .find(|p| p.name == assignment.port)
+                .and_then(|p| p.signals.first())
+                .map(|signal| match &signal.domain {
+                    Domain::Explicit(name) | Domain::Inferred(name) => format!("'{name}"),
+                    _ => "-".to_string(),
+                })
+                .unwrap_or_else(|| "-".to_string());
+            if clock.domain == "-" || have != clock.domain {
+                return Err(ClockError::GtPortDomain {
+                    bundle: contract.bundle.clone(),
+                    port: assignment.port.clone(),
+                    role: assignment.role.as_str(),
+                    side: side.as_str(),
+                    clock: clock.ports[0].clone(),
+                    have,
+                    want: if clock.domain == "-" {
+                        "a named domain".to_string()
+                    } else {
+                        clock.domain.clone()
+                    },
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decides the window clock.
@@ -569,7 +924,7 @@ pub fn resolve(
 /// when the DUT has one clock.
 fn window_clock(
     dut: &Dut,
-    bindings: &[Binding],
+    bindings: &[&Binding],
     outputs: &[ClockOutput],
 ) -> Result<String, ClockError> {
     let mut domains: Vec<&str> = Vec::new();

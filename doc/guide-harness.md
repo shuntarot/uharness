@@ -53,7 +53,8 @@ freq_mhz = 100
 One `[clock.<port>]` per clock port of the DUT — the key is the **port** name,
 not the domain name. An MMCM is generated to make that frequency from the
 board's clock; you do not give divider ratios. Ports in one clock domain must
-ask for the same frequency.
+ask for the same frequency. A clock from a GT names it instead of a frequency:
+`from = "<bundle>.tx"` or `"<bundle>.rx"` ([below](#xgmii-to-the-dut-pcs)).
 
 **Verilog inside the DUT.** If the DUT instantiates Verilog through
 `$sv::<module>`, the DUT project has to bring that file in. `veryl build` lists
@@ -92,6 +93,8 @@ data lives (`backing`); the shape of the port is read from the DUT.**
 | `checkpoint` | table | `dmi` only: what `hio cpu save` and `restore` need to know about the core besides what the Debug Module says (below) |
 | `format` | `"rvfi"` | `trace` only: the records are RVFI; names and widths are checked |
 | `trigger` | array of ports | `trace` only: the ports `hio trace start --when` may test, from `ports`; only these get a comparator. Default: none |
+| `lane` | `"<cage>.<lane>"` | `gt` only, **required**: the board's GT lane, from the target's `[gt]` (below) |
+| `pcs` | `"10gbase-r"` | `gt` only: run the PCS in the harness and give the DUT XGMII (below). Default: none, no DUT ports |
 | `halt` | a `dmi` bundle | `count` only: the Debug Module the harness asks to halt when a marked count is reached. Default: it only marks |
 | `model` | `true` / `false` | an AXI4 memory port: `true` adds the [latency and bandwidth model](#memory-latency-a-model-of-another-systems-memory). Default `false` |
 | `model_depth` | power of two, 2 to 256 | with `model`: how many reads, and writes, it tracks at once. Default 32 |
@@ -119,6 +122,7 @@ Sizes accept a suffix: `4k`, `256M` (1024-based). `depth`, `aperture`,
 | `host_mem` | the host's memory, over PCIe | works; request / response or AXI4, one bundle |
 | `host_irq` | the DUT's interrupt line, sent to the host as INTA (PCIe) | works; one 1-bit output, at most one bundle |
 | `pcie_flr` | the host's Function Level Reset, handed to the DUT (PCIe) | works; one 1-bit input, optionally one 1-bit done output |
+| `gt` | a GT lane of the board (10GBASE-R line rate), driven from the host | [XGMII with `pcs`](#xgmii-to-the-dut-pcs), otherwise no DUT ports; AMD UltraScale GTH and Virtex UltraScale+ GTY (`xilinx/vcu118`: `qsfp1.0`-`qsfp1.3`) |
 
 #### contract — how refined the port is
 
@@ -602,6 +606,106 @@ window_base = 0
 Addresses count from 0 within the region. Anything past the end is refused
 before it is sent.
 
+### GTs: `backing = "gt"`
+
+A `gt` bundle brings up one GT lane of the board, at 10.3125 Gb/s (the line
+rate of 10GBASE-R) unless it sets `line_gbps`. Without `pcs` it has no DUT
+ports: the harness drives the lane alone, so you can check the lane, the cable
+and the reference clock before a DUT uses them. The GT's own PRBS generator
+and checker test the link.
+
+```toml
+[bundle.port0]
+backing = "gt"
+lane    = "qsfp.0"        # cage `qsfp`, its lane 0
+line_gbps = 10.0          # optional; 10.3125 when left out
+```
+
+The lane comes from the target description, which says where the board's GTs
+are. None of the shipped boards has a `[gt]` yet; add one with
+`--target-patch`:
+
+```toml
+# Example values. Take yours from the board's schematic.
+[gt.quad.226]                       # the GT bank
+refclk = { index = 0, pin_p = "P6", freq_mhz = 156.25 }   # MGTREFCLK0
+
+[gt.cage.qsfp]
+kind  = "qsfp"
+lanes = [
+  { quad = 226, channel = "X0Y8", rx_p = "T2", tx_p = "U4" },   # lane 0
+]
+tx_diffctrl = 12                    # TXDIFFCTRL: the board's swing
+```
+
+A quad without a reference clock of its own names the one it borrows:
+`refclk_from = <bank>`. The harness makes one GT IP per quad; its free-running
+clock is the window clock. The quad's PLL makes the line rate as reference
+clock × N / M (N from 16 to 160, M from 1 to 4, 9.8 to 16.375 Gb/s), so the
+reference clock decides which rates there are: 156.25 MHz makes 10.3125 Gb/s,
+100 MHz cannot, but it makes 10.0 Gb/s, which is enough for a loopback. `gen`
+refuses a rate the clock cannot make. Lanes in one quad share the PLL, so they
+share the rate. The GT runs raw, without its 64b/66b gearbox (the PRBS
+checker does not lock through it), so its user clock is the line rate over 64:
+161.13 MHz at 10.3125 Gb/s.
+
+Each bundle gets four registers: `<b>_control` (loopback, PRBS, TX inhibit,
+reset), `<b>_status`, `<b>_prbs_err` (cycles with a PRBS error) and
+`<b>_refclk` (a count of the reference clock). `hio gt` drives them
+([guide-hio.md](guide-hio.md#hio-gt-gt-lanes)). Not in `--target sim`.
+
+#### XGMII to the DUT: `pcs`
+
+With `pcs = "10gbase-r"` the harness runs the 10GBASE-R PCS (64b/66b, the
+scrambler, block lock) and gives the DUT 64-bit XGMII. The DUT is the MAC.
+
+```toml
+[clock.i_tx_clk]
+from = "port0.tx"         # the GT's transmit clock
+[clock.i_rx_clk]
+from = "port0.rx"         # the lane's receive clock
+
+[bundle.port0]
+backing = "gt"
+lane    = "qsfp.0"
+pcs     = "10gbase-r"
+```
+
+| Role | DUT direction | Width | Clock |
+|---|---|---|---|
+| `txd` | output | 64 | `port0.tx` |
+| `txc` | output | 8 | `port0.tx` |
+| `tx_ready` | input | 1 | `port0.tx` |
+| `rxd` | input | 64 | `port0.rx` |
+| `rxc` | input | 8 | `port0.rx` |
+| `rx_valid` | input | 1 | `port0.rx` |
+
+Ports are found by name (`o_port0_txd`, `i_port0_tx_ready`, ...) or listed in
+`ports = { txd = "...", ... }`. The DUT runs these ports in the GT's own
+clocks, because 64b/66b has no clock compensation: XGMII cannot cross clocks
+without adding or dropping idles between frames, and that is the MAC's job.
+Each port must be in the domain of the clock port that takes its clock
+(`i_port0_txd: output 'tx logic<64>`); `gen` refuses one that is not. A reset
+port in such a domain is released in that clock, when the harness is out of
+reset and the host does not hold `dut_reset`.
+
+The GT runs at the line rate over 64 and takes 66 bits per block, so one cycle
+in 33 has no room: then `tx_ready` is low and the DUT keeps `txd` and `txc` as
+they are, and `rx_valid` is low and `rxd` and `rxc` carry nothing. Until the
+receiver finds where blocks start, and while the error rate is high, the DUT
+receives local faults. The PCS stays out of `dut_reset`, so a DUT reset does
+not drop the link.
+
+The DUT also needs a clock from the MMCM (`freq_mhz`): the registers run on it.
+A bundle with `pcs` adds `<b>_pcs_err` (blocks the receiver could not decode),
+and `<b>_status` says whether blocks are locked and whether the error rate is
+high. In the simulation top `hns_sim`, which has no GT, the PCS runs on the
+window clock and its transmitter feeds its own receiver.
+
+The harness constrains only the crossings it built itself. A DUT that moves
+data between a GT clock and another clock bounds its own crossings in
+`[vivado] xdc`; `examples/hw/eth` does this for its frame FIFOs and counts.
+
 ### `[tie_off]`, `[leave_open]`, `[pin]`, `[heartbeat]`, `[pcie]`, `[vivado]`
 
 ```toml
@@ -628,8 +732,9 @@ class_code = 0xff0000     # base / sub / interface, as `lspci -n` shows; default
 bar_bytes  = 4096
 perst_resets_dut = true   # PERST# holds the DUT in reset (never the harness)
 
-[vivado]                  # your own Tcl for synthesis
+[vivado]                  # your own additions to synthesis
 tcl = "vivado.tcl"        # relative to Harness.toml
+xdc = "dut.xdc"           # one path or a list, relative to Harness.toml
 ```
 
 - `perst_resets_dut = false` keeps the DUT running through a host reboot.
@@ -662,7 +767,7 @@ tcl = "vivado.tcl"        # relative to Harness.toml
   resource with as many pins, listed bit 0 first:
   `pin = ["AV28", "AW28", "AU27", "AV27"]`.
 - The XDC gets only the pin and its IOSTANDARD. Input and output delays are
-  yours to state, in `[vivado] tcl`.
+  yours to state, in `[vivado] xdc`.
 - The heartbeat repeats one line a second, and **the counter at the end
   increases** — a stopped harness cannot look alive. It works even when no
   transport does.
@@ -694,8 +799,13 @@ tcl = "vivado.tcl"        # relative to Harness.toml
   set ROUTE_DIRECTIVE    AlternateCLBRouting
   ```
 
-  The file can hold any other Tcl too (`set_param`, more XDC). It is the same
-  for every board; check `$part` in it if a board needs other settings.
+  The file can hold any other Tcl too (`set_param`, files to add). It is the
+  same for every board; check `$part` in it if a board needs other settings.
+- `[vivado] xdc` files are copied to `syn/user1.xdc`, `user2.xdc`, ... in
+  order. `synth.tcl` reads them after the harness's own constraints and
+  before `user.tcl`, with `-unmanaged`, so they may use Tcl such as `if`.
+  The harness constrains only what it built: crossings inside the DUT, and
+  delays on `[pin]` ports, go here.
 
 ## `veryl harness` commands
 

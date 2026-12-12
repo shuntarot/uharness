@@ -1,0 +1,46 @@
+/// 64-bit words from a GT without a gearbox into 66-bit blocks.
+///
+/// It gives a block in 32 cycles out of 33 (`o_valid`). Where a block starts
+/// in the bit stream is not known: `i_slip` moves the boundary one bit later,
+/// and `hns::pcs_block_lock` drives it until the sync headers line up. Bit 0
+/// comes first on the wire, in both.
+pub module pcs_rx_gearbox (
+    i_clk: input clock,
+    i_rst: input reset,
+
+    i_data: input logic<64>,
+    /// Drop one bit, so blocks start one bit later from now on.
+    i_slip: input logic,
+
+    o_block: output logic<66>,
+    o_valid: output logic    ,
+) {
+    // Bits received but not yet in a block, from bit 0, and how many (0..65).
+    var held : logic<65> ;
+    var fill : logic<7>  ;
+    var all  : logic<130>;
+    var total: logic<8>  ;
+
+    always_comb {
+        all   = (({65'h0, held} | ({66'h0, i_data} << fill)) >> i_slip);
+        total = (fill as 8) + 64 - (i_slip as 8);
+    }
+
+    always_ff {
+        if_reset {
+            held    = 0;
+            fill    = 0;
+            o_block = 0;
+            o_valid = 0;
+        } else if total >= 66 {
+            o_block = all[65:0];
+            o_valid = 1;
+            held    = all[130 - 1:66] as 65;
+            fill    = (total - 66) as 7;
+        } else {
+            o_valid = 0;
+            held    = all[64:0];
+            fill    = total as 7;
+        }
+    }
+}

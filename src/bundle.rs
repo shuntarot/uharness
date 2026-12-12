@@ -300,10 +300,17 @@ fn claim<'a>(
     }
 
     // --- 2. The naming rule, only for bundles without `ports` ---
+    // A `gt` bundle without a PCS has no DUT port: the harness drives the GT
+    // itself. It takes no name either, so a DUT port called after it stays
+    // unterminated and is reported as such. `Manifest::validate` refuses
+    // `ports` on it.
     let by_naming: Vec<&str> = manifest
         .bundle
         .iter()
         .filter(|(_, bundle)| bundle.ports.is_none())
+        .filter(|(_, bundle)| {
+            bundle.backing != crate::manifest::Backing::Gt || bundle.pcs.is_some()
+        })
         .map(|(name, _)| name.as_str())
         .collect();
 

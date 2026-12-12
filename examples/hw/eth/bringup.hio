@@ -1,0 +1,63 @@
+# eth -- hio run bringup.hio
+# Frames through one 10GBASE-R lane, looped back inside the GT, so nothing
+# outside the FPGA is needed.
+
+echo == identity ==
+id
+
+# The counts start from 0 with the DUT. The PCS keeps its lock through this.
+reset
+
+echo == loop the lane back inside the GT ==
+gt loopback near-pma
+gt clear
+sleep 100
+gt status
+
+echo == 1000 frames of 60 to 1514 bytes ==
+# To and from one locally administered address. A switch learns it on this
+# port and then drops the frames instead of flooding them to other ports.
+write i_dmac     0x020000000002
+write i_smac     0x020000000002
+write i_len_min  60
+write i_len_max  1514
+write i_len_step 7
+write i_gap      4
+write i_count    1000
+write i_start    0
+write i_start    1
+wait o_frames 1000 --timeout 2
+read o_busy
+read o_frames
+read o_bytes
+read o_data_err
+read o_order_err
+read o_tx_frames
+read o_rx_frames
+read o_tx_dropped
+read o_tx_aborts
+read o_rx_crc
+read o_rx_errors
+read o_rx_dropped
+
+echo == 4 jumbo frames ==
+write i_len_min  9000
+write i_len_max  9000
+write i_len_step 0
+write i_gap      100
+write i_count    4
+write i_start    0
+write i_start    1
+wait o_frames 1004 --timeout 2
+read o_last_len
+read o_data_err
+read o_order_err
+
+# The generator starts on a rise of i_start, and a DUT reset makes a held 1
+# look like one. Leave it at 0 so the next `reset` sends nothing.
+write i_start 0
+
+# On a lane cabled to a switch, `gt loopback off` sends the frames out
+# instead. They do not come back, but `gt status` shows block lock and
+# o_tx_frames counts what left.
+gt loopback off

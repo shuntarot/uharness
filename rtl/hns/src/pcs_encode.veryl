@@ -1,0 +1,157 @@
+/// The 64b/66b encoder of 10GBASE-R: one 64-bit XGMII word (8 lanes, lane 0
+/// first) into one 66-bit block. Combinational.
+///
+/// The block is `{payload, header}`: bit 0 goes first on the wire, so the
+/// 2-bit sync header leads. A word that no block type can carry (a start
+/// outside lane 0 or 4, a control character with no code, data after a
+/// terminate) becomes an error block, as the standard's transmitter does.
+/// It does not check the order of words (a terminate without a start); the
+/// MAC owns that.
+pub module pcs_encode (
+    i_txd  : input  logic<64>,
+    i_txc  : input  logic<8> ,
+    o_block: output logic<66>,
+) {
+    // XGMII control characters.
+    const XS: logic<8> = 8'hfb; // start
+    const XT: logic<8> = 8'hfd; // terminate
+    const XQ: logic<8> = 8'h9c; // sequence ordered set
+    const XF: logic<8> = 8'h5c; // signal ordered set
+
+    // The 7-bit code of a control character, with a valid bit on top.
+    function code (
+        c: input logic<8>,
+    ) -> logic<8> {
+        case c {
+            8'h07  : return {1'b1, 7'h00}; // idle
+            8'h06  : return {1'b1, 7'h06}; // low-power idle
+            8'hfe  : return {1'b1, 7'h1e}; // error
+            8'h1c  : return {1'b1, 7'h2d};
+            8'h3c  : return {1'b1, 7'h33};
+            8'h7c  : return {1'b1, 7'h4b};
+            8'hbc  : return {1'b1, 7'h55};
+            8'hdc  : return {1'b1, 7'h66};
+            8'hf7  : return {1'b1, 7'h78};
+            default: return {1'b0, 7'h1e};
+        }
+    }
+
+    // The 4-bit O code of an ordered set's first character, valid bit on top.
+    function ocode (
+        c: input logic<8>,
+    ) -> logic<5> {
+        case c {
+            XQ     : return {1'b1, 4'h0};
+            XF     : return {1'b1, 4'hf};
+            default: return {1'b0, 4'h0};
+        }
+    }
+
+    // Lane j: its character, 7-bit code, whether the code exists.
+    var lane : logic<64>;
+    var codes: logic<56>;
+    var coded: logic<8> ;
+    var o0   : logic<5> ;
+    var o4   : logic<5> ;
+
+    var cv     : logic<8> ;
+    var after  : logic<8> ;
+    var payload: logic<64>;
+    var ctrl   : logic    ;
+    var done   : logic    ;
+
+    always_comb {
+        lane = i_txd;
+        for j in 0..8 {
+            cv              = code(lane[8 * j+:8]);
+            codes[7 * j+:7] = cv[6:0];
+            coded[j]        = cv[7];
+        }
+        o0 = ocode(lane[7:0]);
+        o4 = ocode(lane[39:32]);
+
+        payload = 0;
+        ctrl    = 1;
+        done    = 0;
+        after   = 0;
+
+        if i_txc == 8'h00 {
+            // All data.
+            payload = i_txd;
+            ctrl    = 0;
+            done    = 1;
+        } else if i_txc == 8'hff && coded == 8'hff {
+            // C0..C7: each code at bit 8 + 7j.
+            payload = {codes, 8'h1e};
+            done    = 1;
+        } else if i_txc == 8'h01 && lane[7:0] == XS {
+            // S0 D1..D7.
+            payload = {i_txd[63:8], 8'h78};
+            done    = 1;
+        } else if i_txc == 8'h1f && coded[3:0] == 4'hf && lane[39:32] == XS {
+            // C0..C3 S4 D5..D7.
+            payload = {i_txd[63:40], 4'h0, codes[27:0], 8'h33};
+            done    = 1;
+        } else if i_txc == 8'h1f && coded[3:0] == 4'hf && o4[4] {
+            // C0..C3 O4 D5..D7.
+            payload = {i_txd[63:40], o4[3:0], codes[27:0], 8'h2d};
+            done    = 1;
+        } else if i_txc == 8'h11 && o0[4] && lane[39:32] == XS {
+            // O0 D1..D3 S4 D5..D7.
+            payload = {i_txd[63:40], 4'h0, o0[3:0], i_txd[31:8], 8'h66};
+            done    = 1;
+        } else if i_txc == 8'h11 && o0[4] && o4[4] {
+            // O0 D1..D3 O4 D5..D7.
+            payload = {i_txd[63:40], o4[3:0], o0[3:0], i_txd[31:8], 8'h55};
+            done    = 1;
+        } else if i_txc == 8'hf1 && o0[4] && coded[7:4] == 4'hf {
+            // O0 D1..D3 C4..C7.
+            payload = {codes[55:28], o0[3:0], i_txd[31:8], 8'h4b};
+            done    = 1;
+        } else {
+            // A terminate in lane k: data before it (one byte up, after the
+            // type), the codes of the controls after it at bit 8 + 7j, zeros
+            // between.
+            for k in 0..8 {
+                // The lanes after the terminate, which must all have codes.
+                after = (8'hfe << k) as 8;
+                if !done && i_txc == (8'hff << k) as 8 && lane[8 * k+:8] == XT && (coded & after) == after {
+                    payload[7:0] = terminate_type(k as 3);
+                    for j in 0..8 {
+                        if j <: k {
+                            payload[8 + 8 * j+:8] = lane[8 * j+:8];
+                        } else if j >: k {
+                            payload[8 + 7 * j+:7] = codes[7 * j+:7];
+                        }
+                    }
+                    done = 1;
+                }
+            }
+        }
+
+        if !done {
+            // Nothing can carry it: all errors.
+            payload = {7'h1e repeat 8, 8'h1e};
+            ctrl    = 1;
+        }
+    }
+
+    // The block type of a terminate in lane k.
+    function terminate_type (
+        k: input logic<3>,
+    ) -> logic<8> {
+        case k {
+            3'd0   : return 8'h87;
+            3'd1   : return 8'h99;
+            3'd2   : return 8'haa;
+            3'd3   : return 8'hb4;
+            3'd4   : return 8'hcc;
+            3'd5   : return 8'hd2;
+            3'd6   : return 8'he1;
+            default: return 8'hff;
+        }
+    }
+
+    // Sync header, first bit first: data 0 then 1, control 1 then 0.
+    assign o_block = {payload, if ctrl ? 2'b01 : 2'b10};
+}

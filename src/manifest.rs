@@ -68,6 +68,9 @@ pub enum Contract {
     /// AMBA APB, as a RISC-V Debug Module offers its DMI. The `p*` roles
     /// decide it.
     Apb,
+    /// The XGMII of a `gt` bundle with `pcs`. The layer decides it, so it is
+    /// never written.
+    Xgmii,
 }
 
 /// The values `contract` accepts. Errors list them in this order.
@@ -114,6 +117,7 @@ impl Contract {
             Contract::Axi => "axi",
             Contract::Corebus => "corebus",
             Contract::Apb => "apb",
+            Contract::Xgmii => "xgmii",
         }
     }
 }
@@ -162,6 +166,9 @@ pub enum Backing {
     /// instructions it retired. It marks the cycle the count reaches two
     /// values, and can ask a Debug Module to halt there.
     Count,
+    /// A multi-gigabit transceiver on a board lane (`lane`). The harness
+    /// owns the GT: its reset, loopback and PRBS are set from registers.
+    Gt,
 }
 
 /// The values `backing` accepts. Errors list them in this order.
@@ -178,6 +185,7 @@ const BACKING_VALUES: &[&str] = &[
     "dmi",
     "trace",
     "count",
+    "gt",
 ];
 
 impl<'de> Deserialize<'de> for Backing {
@@ -199,6 +207,7 @@ impl<'de> Deserialize<'de> for Backing {
             "dmi" => Ok(Backing::Dmi),
             "trace" => Ok(Backing::Trace),
             "count" => Ok(Backing::Count),
+            "gt" => Ok(Backing::Gt),
             // `host_bar` became `reg` or `slave`. Only the author knows which,
             // so it cannot be mapped automatically.
             "host_bar" => Err(serde::de::Error::custom(
@@ -232,6 +241,7 @@ impl Backing {
             Backing::Dmi => "dmi",
             Backing::Trace => "trace",
             Backing::Count => "count",
+            Backing::Gt => "gt",
         }
     }
 }
@@ -332,6 +342,18 @@ pub enum Role {
     /// A modport of `pzbcm::pzcorebus_if`.
     Corebus,
 
+    // --- XGMII, for a `gt` bundle with `pcs`. The DUT is the MAC: `txd` and
+    //     `txc` are DUT outputs, `tx_ready`, `rxd`, `rxc` and `rx_valid` DUT
+    //     inputs.
+    Txd,
+    Txc,
+    /// Low one cycle in 33: the DUT keeps `txd` and `txc` as they are.
+    TxReady,
+    Rxd,
+    Rxc,
+    /// Low one cycle in 33: `rxd` and `rxc` carry no word.
+    RxValid,
+
     // --- APB, for `dmi` and `slave`. The DUT is the slave: `psel` to
     //     `pwdata` are DUT inputs, `prdata`, `pready` and `pslverr` DUT
     //     outputs.
@@ -411,6 +433,12 @@ impl Role {
             Role::Prdata => "prdata",
             Role::Pready => "pready",
             Role::Pslverr => "pslverr",
+            Role::Txd => "txd",
+            Role::Txc => "txc",
+            Role::TxReady => "tx_ready",
+            Role::Rxd => "rxd",
+            Role::Rxc => "rxc",
+            Role::RxValid => "rx_valid",
             Role::Data => "data",
         }
     }
@@ -434,6 +462,14 @@ impl Role {
                 | Role::Prdata
                 | Role::Pready
                 | Role::Pslverr
+        )
+    }
+
+    /// An XGMII role (`gt` with `pcs`).
+    pub fn is_xgmii(&self) -> bool {
+        matches!(
+            self,
+            Role::Txd | Role::Txc | Role::TxReady | Role::Rxd | Role::Rxc | Role::RxValid
         )
     }
 
@@ -769,6 +805,63 @@ pub struct Bundle {
     /// cannot learn from the Debug Module (`dmi` only).
     #[serde(default)]
     pub checkpoint: Option<Checkpoint>,
+
+    /// The board lane of a `gt` bundle, as `<cage>.<lane>` (`qsfp_a.0`). The
+    /// pins and the GT channel come from the target description.
+    #[serde(default)]
+    pub lane: Option<String>,
+
+    /// The line rate of a `gt` bundle in Gb/s. Without it, 10.3125, the rate
+    /// of 10GBASE-R. The quad's reference clock must be able to make it.
+    #[serde(default)]
+    pub line_gbps: Option<f64>,
+
+    /// The PCS a `gt` bundle runs in the harness. With it, the DUT gets
+    /// XGMII; without it, the bundle has no DUT port.
+    #[serde(default)]
+    pub pcs: Option<Pcs>,
+}
+
+/// The values `pcs` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Pcs {
+    /// 10GBASE-R: 64b/66b, the scrambler and block lock, XGMII on 64 bits.
+    #[serde(rename = "10gbase-r")]
+    TenGBaseR,
+}
+
+impl Bundle {
+    /// The keys this bundle sets besides `backing`, by their manifest names.
+    fn keys_set(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        let mut set = |present: bool, key: &'static str| {
+            if present {
+                keys.push(key);
+            }
+        };
+        set(self.contract.is_some(), "contract");
+        set(self.latency.is_some(), "latency");
+        set(self.ports.is_some(), "ports");
+        set(self.addressing.is_some(), "addressing");
+        set(self.access.is_some(), "access");
+        set(self.depth.is_some(), "depth");
+        set(self.aperture.is_some(), "aperture");
+        set(self.window_base.is_some(), "window_base");
+        set(self.dut_base.is_some(), "dut_base");
+        set(self.reset.is_some(), "reset");
+        set(self.format.is_some(), "format");
+        set(self.trigger.is_some(), "trigger");
+        set(self.timeout.is_some(), "timeout");
+        set(self.stall.is_some(), "stall");
+        set(self.halt.is_some(), "halt");
+        set(self.model.is_some(), "model");
+        set(self.model_depth.is_some(), "model_depth");
+        set(self.checkpoint.is_some(), "checkpoint");
+        set(self.lane.is_some(), "lane");
+        set(self.line_gbps.is_some(), "line_gbps");
+        set(self.pcs.is_some(), "pcs");
+        keys
+    }
 }
 
 /// `[bundle.<dmi>.checkpoint]`: the parts of a core's state outside the
@@ -1330,7 +1423,13 @@ pub struct LeaveOpen {
 pub struct Clock {
     /// The frequency (MHz) the DUT needs on this port. Never inferred: the
     /// generator cannot know what the DUT needs from the MMCM.
-    pub freq_mhz: f64,
+    #[serde(default)]
+    pub freq_mhz: Option<f64>,
+
+    /// A GT clock instead of an MMCM output: `<bundle>.tx` or `<bundle>.rx`
+    /// of a `gt` bundle. The GT sets the frequency.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 /// The values `host_transport` takes. `sim` is not one: it belongs to
@@ -1413,6 +1512,7 @@ pub struct Manifest {
 /// ```toml
 /// [vivado]
 /// tcl = "vivado.tcl"
+/// xdc = "dut.xdc"           # or a list
 /// ```
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1421,6 +1521,46 @@ pub struct Vivado {
     /// path is relative to `Harness.toml`. It can set the directives
     /// (`SYNTH_DIRECTIVE`, ...) and anything else Tcl can do at that point.
     pub tcl: Option<PathBuf>,
+
+    /// XDC files of the DUT's own, relative to `Harness.toml`: one path or a
+    /// list. The harness constrains only what it built itself, so a DUT that
+    /// crosses clocks inside bounds those paths here. Read with `-unmanaged`,
+    /// after the harness's constraints and before `tcl`.
+    #[serde(default, deserialize_with = "one_or_many_paths")]
+    pub xdc: Vec<PathBuf>,
+}
+
+/// One path, or a list of them.
+fn one_or_many_paths<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Paths;
+
+    impl<'de> serde::de::Visitor<'de> for Paths {
+        type Value = Vec<PathBuf>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "a path, or a list of paths")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, path: &str) -> Result<Vec<PathBuf>, E> {
+            Ok(vec![PathBuf::from(path)])
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Vec<PathBuf>, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut paths = Vec::new();
+            while let Some(path) = seq.next_element::<PathBuf>()? {
+                paths.push(path);
+            }
+            Ok(paths)
+        }
+    }
+
+    deserializer.deserialize_any(Paths)
 }
 
 /// The variables `synth.tcl` passes to `-directive`, one for each step. Each
@@ -1444,6 +1584,9 @@ pub struct Loaded {
     /// The text of `[vivado] tcl`. It is read with the manifest, so a wrong
     /// path fails `check` too, not only `gen`.
     pub vivado_tcl: Option<String>,
+
+    /// The text of each `[vivado] xdc`, in order, read for the same reason.
+    pub vivado_xdc: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1469,6 +1612,46 @@ pub enum ManifestError {
         )
     )]
     HaltNeedsACount { bundle: String, backing: String },
+
+    #[error("[bundle.{bundle}] has `backing = \"gt\"` but no `lane`")]
+    #[diagnostic(
+        code(harness::manifest::gt_needs_a_lane),
+        help(
+            "A `gt` bundle uses one lane of a cage on the board. Name it as `<cage>.<lane>`, with the cage from the target's `[gt.cage.<name>]`:\n\n    [bundle.{bundle}]\n    backing = \"gt\"\n    lane    = \"qsfp_a.0\""
+        )
+    )]
+    GtNeedsALane { bundle: String },
+
+    #[error("[bundle.{bundle}] has `{key}`, which a `gt` bundle does not use")]
+    #[diagnostic(
+        code(harness::manifest::gt_key_not_applicable),
+        help(
+            "A `gt` bundle takes `lane`, `line_gbps` and `pcs`, and `ports` with `pcs`. The harness drives the GT and the PCS itself. Remove `{key}`."
+        )
+    )]
+    GtKeyNotApplicable { bundle: String, key: &'static str },
+
+    #[error("[bundle.{bundle}] lists `ports`, but has no `pcs`")]
+    #[diagnostic(
+        code(harness::manifest::gt_ports_need_a_pcs),
+        help(
+            "Without a PCS the harness drives the GT itself, and no DUT port joins the bundle. For XGMII to the DUT, add:\n\n    pcs = \"10gbase-r\"\n\nOtherwise remove `ports`."
+        )
+    )]
+    GtPortsNeedAPcs { bundle: String },
+
+    #[error("[bundle.{bundle}] sets `{key}`, but its backing is `{backing}`")]
+    #[diagnostic(
+        code(harness::manifest::lane_needs_a_gt),
+        help(
+            "`{key}` is for a GT on a board lane. A `{backing}` bundle has none.\n\nRemove it, or use `backing = \"gt\"`."
+        )
+    )]
+    LaneNeedsAGt {
+        bundle: String,
+        key: &'static str,
+        backing: String,
+    },
 
     #[error("[bundle.{bundle}] halt = \"{dmi}\" is not a `dmi` bundle")]
     #[diagnostic(
@@ -1558,6 +1741,17 @@ pub enum ManifestError {
         )
     )]
     VivadoTclUnreadable {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("cannot read `{}` given by `[vivado] xdc`", path.display())]
+    #[diagnostic(
+        code(harness::manifest::vivado_xdc_unreadable),
+        help("The path is relative to Harness.toml. Fix it, or remove it from `[vivado] xdc`.")
+    )]
+    VivadoXdcUnreadable {
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -1800,9 +1994,9 @@ fn parse(text: &str, path: &Path) -> Result<Loaded, ManifestError> {
 
     manifest.validate()?;
 
+    let dir = path.parent().unwrap_or(Path::new(""));
     let vivado_tcl = match &manifest.vivado.tcl {
         Some(tcl) => {
-            let dir = path.parent().unwrap_or(Path::new(""));
             let full = dir.join(tcl);
             let text = fs::read_to_string(&full)
                 .map_err(|source| ManifestError::VivadoTclUnreadable { path: full, source })?;
@@ -1810,11 +2004,22 @@ fn parse(text: &str, path: &Path) -> Result<Loaded, ManifestError> {
         }
         None => None,
     };
+    let vivado_xdc = manifest
+        .vivado
+        .xdc
+        .iter()
+        .map(|xdc| {
+            let full = dir.join(xdc);
+            fs::read_to_string(&full)
+                .map_err(|source| ManifestError::VivadoXdcUnreadable { path: full, source })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Loaded {
         manifest,
         path: path.to_path_buf(),
         vivado_tcl,
+        vivado_xdc,
     })
 }
 
@@ -1891,6 +2096,42 @@ impl Manifest {
         }
 
         for (name, bundle) in &self.bundle {
+            if bundle.backing == Backing::Gt {
+                if bundle.lane.is_none() {
+                    return Err(ManifestError::GtNeedsALane {
+                        bundle: name.clone(),
+                    });
+                }
+                if let Some(key) = bundle
+                    .keys_set()
+                    .into_iter()
+                    .find(|k| !["lane", "line_gbps", "pcs", "ports"].contains(k))
+                {
+                    return Err(ManifestError::GtKeyNotApplicable {
+                        bundle: name.clone(),
+                        key,
+                    });
+                }
+                if bundle.ports.is_some() && bundle.pcs.is_none() {
+                    return Err(ManifestError::GtPortsNeedAPcs {
+                        bundle: name.clone(),
+                    });
+                }
+            } else if let Some(key) = [
+                (bundle.lane.is_some(), "lane"),
+                (bundle.line_gbps.is_some(), "line_gbps"),
+                (bundle.pcs.is_some(), "pcs"),
+            ]
+            .iter()
+            .find(|(set, _)| *set)
+            .map(|(_, key)| *key)
+            {
+                return Err(ManifestError::LaneNeedsAGt {
+                    bundle: name.clone(),
+                    key,
+                    backing: bundle.backing.to_string(),
+                });
+            }
             if let Some(dmi) = &bundle.halt {
                 if bundle.backing != Backing::Count {
                     return Err(ManifestError::HaltNeedsACount {

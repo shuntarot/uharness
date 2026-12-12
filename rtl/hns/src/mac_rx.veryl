@@ -1,0 +1,171 @@
+/// MAC receive: 64-bit XGMII from `pcs_rx` to a frame stream (see `mac_pkg`).
+///
+/// - A frame may start in lane 0 or lane 4. Frames that start in lane 4 are
+///   moved by 4 bytes, so byte 0 is always in lane 0 of the output.
+/// - Removes the preamble and the FCS. The FCS is checked.
+/// - tuser is 1 on the last beat when the FCS is wrong or the frame had an
+///   error (a control character inside the frame).
+/// - The PCS gives a beat when i_valid is 1.
+/// - The output has no ready, like a real link.
+pub module mac_rx (
+    i_clk: input clock,
+    i_rst: input reset,
+
+    // XGMII input
+    i_rxd  : input logic<64>,
+    i_rxc  : input logic<8> ,
+    i_valid: input logic    ,
+
+    // Frame stream output
+    o_tvalid: output logic    ,
+    o_tdata : output logic<64>,
+    o_tkeep : output logic<8> ,
+    o_tlast : output logic    ,
+    o_tuser : output logic    ,
+
+    // Events (one cycle)
+    o_ev_frame: output logic, // a good frame
+    o_ev_crc  : output logic, // FCS was wrong
+    o_ev_err  : output logic, // control character inside a frame, or too short
+) {
+    import mac_pkg::*;
+
+    // ---- Lane alignment ----
+    // The beat before this one, and whether its frame starts in lane 4.
+    var hd: logic<64>;
+    var hc: logic<8> ;
+    var m4: logic    ;
+
+    always_ff {
+        if_reset {
+            hd = IDLE_D;
+            hc = IDLE_C;
+            m4 = 0;
+        } else if i_valid {
+            hd = i_rxd;
+            hc = i_rxc;
+            if i_rxc[0] && i_rxd[7:0] == START {
+                m4 = 0;
+            } else if i_rxc[4] && i_rxd[39:32] == START {
+                m4 = 1;
+            }
+        }
+    }
+
+    // Aligned beat: a frame always starts in lane 0 here.
+    let ad: logic<64> = if m4 ? {i_rxd[31:0], hd[63:32]} : hd;
+    let ac: logic<8>  = if m4 ? {i_rxc[3:0], hc[7:4]} : hc;
+
+    // ---- Frame ----
+    var inf : logic    ; // inside a frame
+    var crc : logic<32>;
+    var pv  : logic    ; // pd holds a full beat not sent yet
+    var pd  : logic<64>;
+    var tv  : logic    ; // tail beat to send next cycle
+    var tdat: logic<64>;
+    var tkp : logic<8> ;
+    var tus : logic    ;
+
+    // First control lane (8: none)
+    var t: logic<4>;
+    always_comb {
+        t = 8;
+        for i in 0..8 {
+            if ac[7 - i] {
+                t = (7 - i) as 4;
+            }
+        }
+    }
+    let ctl : logic<8>  = ad[8 * t[2:0]+:8];
+    let is_s: logic     = ac[0] && ad[7:0] == START && ac[7:1] == 0 && ad[63:8] == PRE_D[63:8];
+    let crcf: logic<32> = crc_beat(crc, ad, t);
+    let bad : logic     = ctl != TERM;
+    let good: logic     = !bad && crcf == CRC_RESIDUE;
+
+    always_ff {
+        if_reset {
+            inf        = 0;
+            crc        = CRC_INIT;
+            pv         = 0;
+            pd         = 0;
+            tv         = 0;
+            tdat       = 0;
+            tkp        = 0;
+            tus        = 0;
+            o_tvalid   = 0;
+            o_tdata    = 0;
+            o_tkeep    = 0;
+            o_tlast    = 0;
+            o_tuser    = 0;
+            o_ev_frame = 0;
+            o_ev_crc   = 0;
+            o_ev_err   = 0;
+        } else {
+            o_tvalid   = 0;
+            o_tlast    = 0;
+            o_tuser    = 0;
+            o_ev_frame = 0;
+            o_ev_crc   = 0;
+            o_ev_err   = 0;
+            if tv {
+                o_tvalid = 1;
+                o_tdata  = tdat;
+                o_tkeep  = tkp;
+                o_tlast  = 1;
+                o_tuser  = tus;
+                tv       = 0;
+            }
+            if i_valid {
+                if !inf {
+                    if is_s {
+                        inf = 1;
+                        crc = CRC_INIT;
+                        pv  = 0;
+                    }
+                } else if t == 8 {
+                    // Eight frame bytes. Send the beat before it.
+                    crc = crc_beat(crc, ad, 8);
+                    if pv {
+                        o_tvalid = 1;
+                        o_tdata  = pd;
+                        o_tkeep  = 8'hff;
+                    }
+                    pd = ad;
+                    pv = 1;
+                } else {
+                    // Last beat: t bytes, then T (or an error).
+                    // The last 4 frame bytes are the FCS.
+                    inf = 0;
+                    pv  = 0;
+                    if t >= 4 && pv {
+                        o_tvalid = 1;
+                        o_tdata  = pd;
+                        o_tkeep  = 8'hff;
+                        o_tlast  = t == 4;
+                        o_tuser  = t == 4 && !good;
+                        tv       = t >: 4;
+                        tdat     = ad;
+                        tkp      = bytes_keep(t - 4);
+                        tus      = !good;
+                    } else if t >: 4 {
+                        o_tvalid = 1;
+                        o_tdata  = ad;
+                        o_tkeep  = bytes_keep(t - 4);
+                        o_tlast  = 1;
+                        o_tuser  = !good;
+                    } else if pv {
+                        o_tvalid = 1;
+                        o_tdata  = pd;
+                        o_tkeep  = bytes_keep(t + 4);
+                        o_tlast  = 1;
+                        o_tuser  = !good;
+                    }
+                    // A frame with no data bytes is not sent.
+                    o_ev_frame = good && (pv || t >: 4);
+                    o_ev_crc   = !bad && crcf != CRC_RESIDUE;
+                    o_ev_err   = bad || !(pv || t >: 4);
+                }
+            }
+        }
+    }
+}

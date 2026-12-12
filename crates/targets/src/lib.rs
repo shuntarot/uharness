@@ -945,6 +945,140 @@ pub fn pcie(target: &Target) -> Pcie {
     }
 }
 
+/// `[gt]` of a target description: the board's multi-gigabit transceivers
+/// that reach a cage (SFP, QSFP), apart from the ones PCIe uses.
+///
+/// Two kinds of fact are kept apart. A **quad** has a reference clock on a
+/// pin, or borrows one from a neighbour. A **cage** has lanes, and each lane
+/// sits on one GT channel. Both come from the board's schematic.
+///
+/// As elsewhere, a key that is absent or has the wrong type is `None`, and the
+/// generator refuses what it needs and does not find.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Gt {
+    /// `[gt.quad.<bank>]`, by bank number (`"226"`).
+    pub quads: std::collections::BTreeMap<String, GtQuad>,
+    /// `[gt.cage.<name>]`, by cage name (`"qsfp_a"`).
+    pub cages: std::collections::BTreeMap<String, GtCage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GtQuad {
+    /// The quad's own reference clock.
+    pub refclk: Option<GtRefclk>,
+    /// The bank of the quad whose reference clock this one uses, when it has
+    /// none of its own.
+    pub refclk_from: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GtRefclk {
+    /// Which of the quad's two reference clock inputs (`MGTREFCLK0` or
+    /// `MGTREFCLK1`).
+    pub index: Option<u32>,
+    /// The p side. The n side is its pair.
+    pub pin_p: Option<String>,
+    pub freq_mhz: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GtCage {
+    /// `sfp`, `qsfp28`, ... Only shown to the user for now.
+    pub kind: Option<String>,
+    /// Lane 0 of the module first.
+    pub lanes: Vec<GtLane>,
+    /// The transmitter swing, as the GT's `TXDIFFCTRL` port takes it. Its
+    /// width depends on the GT type.
+    pub tx_diffctrl: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GtLane {
+    /// The bank of the quad the channel is in.
+    pub quad: Option<String>,
+    /// The channel's site without the type, as the GT IP names it (`X0Y7`).
+    /// The pins do not give it without Vivado's package data.
+    pub channel: Option<String>,
+    /// Only the p side of each pair, as for PCIe.
+    pub rx_p: Option<String>,
+    pub tx_p: Option<String>,
+}
+
+/// `[gt]`, or `None` when the description has none.
+pub fn gt(target: &Target) -> Option<Gt> {
+    let t = target.table.get("gt")?.as_table()?;
+    // A bank is written as a table key (a string) or as a number.
+    let bank = |v: &toml::Value| {
+        v.as_integer()
+            .map(|i| i.to_string())
+            .or_else(|| v.as_str().map(|s| s.to_string()))
+    };
+    let mut gt = Gt::default();
+    if let Some(quads) = t.get("quad").and_then(|v| v.as_table()) {
+        for (name, quad) in quads {
+            let Some(q) = quad.as_table() else { continue };
+            let refclk = q
+                .get("refclk")
+                .and_then(|v| v.as_table())
+                .map(|r| GtRefclk {
+                    index: r
+                        .get("index")
+                        .and_then(|v| v.as_integer())
+                        .and_then(|i| u32::try_from(i).ok()),
+                    pin_p: r
+                        .get("pin_p")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    freq_mhz: r
+                        .get("freq_mhz")
+                        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))),
+                });
+            gt.quads.insert(
+                name.clone(),
+                GtQuad {
+                    refclk,
+                    refclk_from: q.get("refclk_from").and_then(bank),
+                },
+            );
+        }
+    }
+    if let Some(cages) = t.get("cage").and_then(|v| v.as_table()) {
+        for (name, cage) in cages {
+            let Some(c) = cage.as_table() else { continue };
+            let text = |v: &toml::Table, key: &str| {
+                v.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+            };
+            let lanes = c
+                .get("lanes")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_table())
+                        .map(|l| GtLane {
+                            quad: l.get("quad").and_then(bank),
+                            channel: text(l, "channel"),
+                            rx_p: text(l, "rx_p"),
+                            tx_p: text(l, "tx_p"),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            gt.cages.insert(
+                name.clone(),
+                GtCage {
+                    kind: text(c, "kind"),
+                    lanes,
+                    tx_diffctrl: c
+                        .get("tx_diffctrl")
+                        .and_then(|v| v.as_integer())
+                        .and_then(|i| u32::try_from(i).ok()),
+                },
+            );
+        }
+    }
+    Some(gt)
+}
+
 /// `[provides.dram]` of a target description: the memory on the board, and
 /// the controller settings measured for it.
 ///

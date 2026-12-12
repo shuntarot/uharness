@@ -1,0 +1,74 @@
+/// `hns::gray_count` counts the cycles `i_inc` is high, one cycle late, in
+/// Gray code. Saturating, it stops at the largest value; wrapping, it goes on
+/// from 0. `i_clear` holds it at 0. The counts are 3 bits wide here.
+#[test(gray_count_saturates_or_wraps)]
+module test_gray_count {
+    inst clk: $tb::clock_gen;
+
+    var clear: logic   ;
+    var inc  : logic   ;
+    var sat_g: logic<3>;
+    var wrap_g: logic<3>;
+
+    inst u_sat: gray_count #(
+        W       : 3,
+        SATURATE: 1,
+    ) (
+        i_clk  : clk  ,
+        i_clear: clear,
+        i_inc  : inc  ,
+        o_gray : sat_g,
+    );
+
+    inst u_wrap: gray_count #(
+        W       : 3,
+        SATURATE: 0,
+    ) (
+        i_clk  : clk   ,
+        i_clear: clear ,
+        i_inc  : inc   ,
+        o_gray : wrap_g,
+    );
+
+    function gray (
+        n: input logic<3>,
+    ) -> logic<3> {
+        return n ^ (n >> 1);
+    }
+
+    initial {
+        clear = 1;
+        inc   = 0;
+        clk.next(3);
+        clear = 0;
+        clk.next(2);
+        $assert(sat_g == 0 && wrap_g == 0, "both start at 0 after a clear");
+
+        // Three counts: the input is taken a cycle late.
+        inc = 1;
+        clk.next(3);
+        inc = 0;
+        clk.next(2);
+        $assert(sat_g == gray(3), "three counted");
+        $assert(wrap_g == gray(3), "three counted, wrapping too");
+
+        // Six more: 9 is past the 3-bit end.
+        inc = 1;
+        clk.next(6);
+        inc = 0;
+        clk.next(2);
+        $assert(sat_g == gray(7), "the saturating count stops at 7");
+        $assert(wrap_g == gray(1), "the wrapping count goes on from 0");
+
+        // A clear holds both at 0, even while counting.
+        clear = 1;
+        inc   = 1;
+        clk.next(3);
+        $assert(sat_g == 0 && wrap_g == 0, "held at 0 while cleared");
+        clear = 0;
+        inc   = 0;
+        clk.next(2);
+        $assert(sat_g == 0 && wrap_g == 0, "nothing counted after the clear");
+        $finish();
+    }
+}

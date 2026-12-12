@@ -1,0 +1,34 @@
+[dut]
+module = "dut_top"
+
+# The window clock. The generator and the checker run on it, so it is fast
+# enough to fill the line (64 bits at 156.25 MHz is 10 Gb/s).
+[clock.i_clk]
+freq_mhz = 156.25
+
+# XGMII comes in the GT's clocks.
+[clock.i_tx_clk]
+from = "eth.tx"
+
+[clock.i_rx_clk]
+from = "eth.rx"
+
+[bundle.ctl]
+backing = "reg"
+ports   = ["i_start", "i_count", "i_dmac", "i_smac", "i_len_min", "i_len_max", "i_len_step",
+           "i_gap", "o_busy",
+           "i_clear", "o_frames", "o_bytes", "o_data_err", "o_order_err", "o_last_len",
+           "o_tx_dropped", "o_tx_frames", "o_tx_aborts",
+           "o_rx_frames", "o_rx_crc", "o_rx_errors", "o_rx_dropped"]
+
+# One 10GBASE-R lane: the harness holds the GT and the PCS, and the DUT gets
+# XGMII (o_eth_txd, i_eth_rxd, ...). The lane names a cage in the target
+# description's `[gt]`: QSFP1 lane 0 of the VCU118 here
+# (`--target xilinx/vcu118`). On another board, name one of its cages.
+[bundle.eth]
+backing = "gt"
+lane    = "qsfp1.0"
+pcs     = "10gbase-r"
+
+[vivado]
+xdc = "dut.xdc"

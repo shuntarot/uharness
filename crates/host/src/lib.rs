@@ -41,7 +41,7 @@ pub mod trace;
 mod model;
 
 pub use bridge::{Batch, Bridge, JtagIo, ReadHandle, Reads};
-pub use bus::{Bus, Error};
+pub use bus::{Bus, Error, Waited};
 pub use frame::{Frame, Op, Response};
 pub use ftdi::Ftdi;
 pub use mpsse::{Chan, Mpsse, ProbeConfig};

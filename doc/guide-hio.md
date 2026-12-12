@@ -53,11 +53,13 @@ enough (`--serial 8107`).
 | `erase` | clear the configuration memory |
 | `id` | check magic and map hash; also shows `timeouts` |
 | `read` / `write` | a register by name, or a region as `<region> <off> [words]` |
+| `wait` | until a register (or `<region> <off>`) holds a value; `--mask`, `--timeout` |
 | `load <bundle> <file>` | put a `.bin` or `.elf` in a memory |
 | `memtest <bundle>` | write a pattern and read it back; **the contents are lost** |
 | `drain <bundle>` | empty a `host_poll_fifo`, oldest first; `--text` prints 8-bit entries as text, such as a serial output |
 | `trace …` | a `trace` ring: `start`, `stop`, `status`, `dump`; see [`hio trace`](guide-cpu.md#hio-trace-the-last-instructions) |
 | `count …` | a `count`: `start`, `stop`, `status` (`--append` adds a record to a file); see [`hio count`](guide-cpu.md#hio-count-count-instructions-and-mark-two-counts) |
+| `gt …` | `gt` bundles: `status`, `loopback`, `prbs`, `inhibit`, `clear`, `reset`; see [`hio gt`](#hio-gt-gt-lanes) |
 | `dump` | read every register |
 | `reset` | reset the DUT only; `--hold` / `--release` keep it in reset |
 | `bench` | how fast the window is; `<region> --both` measures writes too; `--suite` measures everything; see [`hio bench`](#hio-bench-how-fast) |
@@ -245,7 +247,7 @@ echo loading
 reset --hold
 load dmem prog.elf --base 0x80000000 --verify
 reset --release
-sleep 100
+wait status 0x1 --mask 0x1 --timeout 2   # until bit 0 is set
 read status
 ```
 
@@ -257,6 +259,8 @@ One command per line, written exactly as on the command line; `#` comments;
 `echo` and `sleep <ms>` exist only here. **The whole file is parsed before the
 board is touched**, and the first error stops it with the line and its number.
 `program` and `erase` cannot appear — reconfiguration stays outside a procedure.
+`wait` waits for a value instead of a fixed time; when its `--timeout` runs out,
+the file stops there.
 
 ## `hio load` and `memtest`
 
@@ -461,6 +465,37 @@ writes with the PS7 IP. When the harness's `dram` is the PS's, `hio program`
 runs it after the bitstream, from the `ps7_init.tcl` beside it. A design
 without a `dram` bundle does not use the PS, and `hio program` leaves it
 alone.
+
+## `hio gt`: GT lanes
+
+For a design with `gt` bundles ([guide-harness.md](guide-harness.md#gts-backing--gt)).
+Without bundle names, each command acts on every `gt` bundle.
+
+```bash
+hio gt loopback near-pma      # each lane's TX back to its RX, inside the GT
+hio gt prbs 31                # send and check PRBS-31; the error count restarts
+hio gt status                 # per lane: reset, RX clock, power, PRBS, PCS, refclk
+hio gt clear port0            # set port0's error counts to 0
+hio gt prbs off
+hio gt loopback off
+hio gt reset                  # reset the GTs and wait until they are back
+```
+
+`near-pma` needs nothing outside the FPGA, so start there; `near-pcs`,
+`far-pma` and `far-pcs` are the GT's other loopbacks. The transmitter still
+drives its pins during a near-end loopback. `loopback` resets the GTs after
+the change, because a receiver does not always find the new path by itself.
+`inhibit on` holds a transmitter quiet, and that stops a near-end loopback
+too. `reset` resets every lane of a bundle's quad: the GT IP has one reset per
+quad.
+
+`status` counts the error cycles since the last clear, and says whether the
+checker has locked onto the pattern. With a PCS it also says whether blocks are
+locked, whether the error rate is high, and how many blocks could not be
+decoded since the last clear. It also measures the reference clock: it
+reads its count twice, half a second apart, and prints the frequency with how
+far the read times could be off. A quad whose reference clock does not run
+stays in reset; `status` shows both.
 
 ## `hns-host` as a library
 
