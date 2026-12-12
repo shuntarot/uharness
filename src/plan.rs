@@ -94,6 +94,8 @@ pub struct Board {
     pub feasibility: Feasibility,
     /// The `gt` bundles, grouped by quad. Empty without one.
     pub gts: Vec<crate::gt::QuadPlan>,
+    /// The control pins of the cages those bundles use, held at a constant.
+    pub gt_pins: Vec<crate::gt::CagePin>,
 }
 
 impl Plan {
@@ -456,10 +458,12 @@ pub fn build(
             )?;
             let gts =
                 crate::gt::resolve(&loaded.manifest, &target, feasibility.transport == "pcie")?;
+            let gt_pins = crate::gt::cage_pins(&loaded.manifest, &target)?;
             Some(Board {
                 clocks,
                 feasibility,
                 gts,
+                gt_pins,
                 target,
             })
         }

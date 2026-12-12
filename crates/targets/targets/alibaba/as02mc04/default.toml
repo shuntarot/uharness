@@ -175,3 +175,33 @@ gt_quad = "GTY_Quad_225"
 # The PCIe hard block, read back from the `.xci` of the design that trained
 # gen3 x8 on this card.
 block   = "X0Y0"
+
+# --- GT (SFP28) ---
+#
+# Two SFP28 cages on GTY bank 227, from taxi's `syn/sfp28.xdc`: cage 0 is
+# channel X0Y15 (rx A4, tx B7), cage 1 is X0Y14 (rx B2, tx D7). Each cage is
+# one lane. The PCIe lanes are in banks 224 and 225, so both can be used at
+# once.
+#
+# Reference clock: MGTREFCLK0 of bank 227 (K7), from the fixed 156.25 MHz
+# oscillator Y1; nothing needs setting over I2C. No polarity inversion (taxi
+# sets none). `tx_diffctrl = 16` in the 5-bit GTYE4 field, taxi's default,
+# which its AS02MC04 build does not override.
+#
+# The KU3P has only GTY quads, but the Kintex UltraScale+ family has GTH ones
+# too, so the type is stated.
+#
+# **Not run on hardware yet** with the harness.
+[gt.quad.227]
+type   = "gty"
+refclk = { index = 0, pin_p = "K7", freq_mhz = 156.25 }
+
+[gt.cage.sfp0]
+kind        = "sfp28"
+lanes       = [{ quad = 227, channel = "X0Y15", rx_p = "A4", tx_p = "B7" }]
+tx_diffctrl = 16
+
+[gt.cage.sfp1]
+kind        = "sfp28"
+lanes       = [{ quad = 227, channel = "X0Y14", rx_p = "B2", tx_p = "D7" }]
+tx_diffctrl = 16

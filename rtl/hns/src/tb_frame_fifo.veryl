@@ -253,6 +253,7 @@ module test_frame_fifo {
 /// lower half inverted, and its tkeep a copy, so every bit of the wider entry
 /// is checked on the way out; the lower half goes to `frame_check`. The
 /// reader keeps up, so nothing is dropped (dropping is the other test's).
+/// The entries are in block RAM here, so both forms of the memory run.
 #[test(frame_fifo_carries_a_wider_beat)]
 module test_frame_fifo_wide {
     inst wclk: $tb::clock_gen #( period: 3 );
@@ -300,8 +301,9 @@ module test_frame_fifo_wide {
     var cr    : logic     ;
 
     inst u_fifo: frame_fifo #(
-        DEPTH: 256,
-        WIDTH: 128,
+        DEPTH    : 256,
+        WIDTH    : 128,
+        BLOCK_RAM: 1  ,
     ) (
         is_clk     : wclk     ,
         is_rst     : wrst     ,

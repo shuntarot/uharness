@@ -964,6 +964,10 @@ pub struct Gt {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GtQuad {
+    /// `type`: the GT type of the quad, `gth` or `gty`. Needed where the
+    /// device family does not decide it (Kintex and Zynq UltraScale+ have
+    /// devices with GTH, with GTY, or with both).
+    pub gt_type: Option<String>,
     /// The quad's own reference clock.
     pub refclk: Option<GtRefclk>,
     /// The bank of the quad whose reference clock this one uses, when it has
@@ -990,6 +994,21 @@ pub struct GtCage {
     /// The transmitter swing, as the GT's `TXDIFFCTRL` port takes it. Its
     /// width depends on the GT type.
     pub tx_diffctrl: Option<u32>,
+    /// `drive`: the cage's control pins the harness holds at a constant
+    /// while a lane of the cage is used (an SFP's TX disable, say).
+    pub drive: Vec<GtDrive>,
+}
+
+/// One entry of `[gt.cage.<name>] drive`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GtDrive {
+    /// The signal's name, which names the top's port (`tx_disable_b`).
+    pub name: Option<String>,
+    pub pin: Option<String>,
+    /// The pin's I/O standard (`LVCMOS18`).
+    pub standard: Option<String>,
+    /// `0` or `1`; another number is kept so that it can be refused.
+    pub value: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1036,6 +1055,10 @@ pub fn gt(target: &Target) -> Option<Gt> {
             gt.quads.insert(
                 name.clone(),
                 GtQuad {
+                    gt_type: q
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
                     refclk,
                     refclk_from: q.get("refclk_from").and_then(bank),
                 },
@@ -1072,6 +1095,21 @@ pub fn gt(target: &Target) -> Option<Gt> {
                         .get("tx_diffctrl")
                         .and_then(|v| v.as_integer())
                         .and_then(|i| u32::try_from(i).ok()),
+                    drive: c
+                        .get("drive")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_table())
+                                .map(|d| GtDrive {
+                                    name: text(d, "name"),
+                                    pin: text(d, "pin"),
+                                    standard: text(d, "standard"),
+                                    value: d.get("value").and_then(|v| v.as_integer()),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 },
             );
         }

@@ -426,6 +426,13 @@ pub fn run(
                 &emit::gt_xdc(&plan),
                 "GT pins (XDC)",
             )?);
+            for quad in crate::gt::refclks(&plan.board().gts) {
+                written.push(write(
+                    &out.join("syn").join(format!("{}.v", quad.refclk_name())),
+                    &emit::gt_refclk(quad),
+                    "GT reference clock buffer (Verilog)",
+                )?);
+            }
             for quad in &plan.board().gts {
                 written.push(write(
                     &out.join("syn").join(format!("{}.v", quad.wrap_name())),
