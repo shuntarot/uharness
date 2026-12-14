@@ -5,7 +5,8 @@
 /// in order; frames with tuser are dropped; frames that find the FIFO full are
 /// dropped and counted, and the ones after them get through; a frame longer
 /// than the FIFO is dropped. A reset of the read side alone empties the FIFO,
-/// and nothing stale comes out after it.
+/// and nothing stale comes out after it. `os_level` counts the beats in the
+/// RAM, and is 0 after that reset.
 #[test(frame_fifo_keeps_whole_good_frames)]
 module test_frame_fifo {
     inst wclk: $tb::clock_gen #( period: 2 );
@@ -70,6 +71,7 @@ module test_frame_fifo {
     var ok      : logic<8> ;
     var ol      : logic    ;
     var cr      : logic    ;
+    var level   : logic<6> ;
 
     inst u_fifo: frame_fifo #(
         DEPTH: DEPTH,
@@ -85,6 +87,7 @@ module test_frame_fifo {
         os_ev_frame: ev_frame,
         os_ev_bad  : ev_bad  ,
         os_ev_full : ev_full ,
+        os_level   : level   ,
         id_clk     : rclk    ,
         id_rst     : frst    ,
         od_tvalid  : ov      ,
@@ -217,6 +220,8 @@ module test_frame_fifo {
         c_block = 1;
         run(20, 64, 64, 0, 4);
         $assert(n_full != 0 && n_kept + n_full == 120, "3: full drops counted");
+        // 8 beats a frame; the read side holds 2 of them out of the RAM.
+        $assert(level == (n_kept - 100) * 8 - 2, "3: level counts the beats in the RAM");
         c_block = 0;
         for _i in 0..100000 {
             if c_frames != n_kept {
@@ -224,6 +229,8 @@ module test_frame_fifo {
             }
         }
         $assert(c_frames == n_kept && c_derr == 0, "3: kept frames arrive whole");
+        wclk.next(10);
+        $assert(level == 0, "3: level is 0 when drained");
 
         // 4. A frame longer than the FIFO can never fit; the next ones do.
         mark = n_full;
@@ -245,6 +252,14 @@ module test_frame_fifo {
         run(5, 60, 60, 0, 40);
         $assert(n_kept == mark + 5, "5: the write side kept them");
         $assert(c_frames == n_kept && c_derr == 0 && c_oerr == oerrs, "5: later frames arrive in order");
+
+        // 6. A reset of the read side alone takes the level back to 0.
+        c_block = 1;
+        run(2, 64, 64, 0, 4);
+        $assert(level == 14, "6: two frames in, two beats out of the RAM");
+        frst.assert(rclk);
+        wclk.next(10);
+        $assert(level == 0, "6: level is 0 after the reset");
         $finish();
     }
 }
@@ -316,6 +331,7 @@ module test_frame_fifo_wide {
         os_ev_frame: kept     ,
         os_ev_bad  : _        ,
         os_ev_full : _        ,
+        os_level   : _        ,
         id_clk     : rclk     ,
         id_rst     : rrst     ,
         od_tvalid  : ov       ,
@@ -472,6 +488,7 @@ module test_frame_fifo_wait {
         os_ev_frame: _   ,
         os_ev_bad  : _   ,
         os_ev_full : _   ,
+        os_level   : _   ,
         id_clk     : wclk,
         id_rst     : wrst,
         od_tvalid  : av  ,
@@ -504,6 +521,7 @@ module test_frame_fifo_wait {
         os_ev_frame: kept,
         os_ev_bad  : _   ,
         os_ev_full : full,
+        os_level   : _   ,
         id_clk     : rclk,
         id_rst     : rrst,
         od_tvalid  : ov  ,
