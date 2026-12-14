@@ -9389,12 +9389,15 @@ fn count_note(bundle: &str, role: &str) -> Option<String> {
 fn gt_note(role: &str) -> Option<&'static str> {
     Some(match role {
         "control" => {
-            "[2:0] loopback (0 off, 1 near-end PCS, 2 near-end PMA, 4 far-end PMA, 6 far-end PCS), [7:4] PRBS (0 off, 1 PRBS-7, 2 -9, 3 -15, 4 -23, 5 -31), 8 hold TX quiet, 9 clear the PRBS errors, 12 hold the quad's GTs in reset"
+            "[2:0] loopback (0 off, 1 near-end PCS, 2 near-end PMA, 4 far-end PMA, 6 far-end PCS), [7:4] PRBS (0 off, 1 PRBS-7, 2 -9, 3 -15, 4 -23, 5 -31), 8 hold TX quiet, 9 clear the PRBS errors and `pcs_err`, 12 hold the quad's GTs in reset"
         }
         "status" => {
-            "0 TX out of reset, 1 RX out of reset (both for the whole quad), 2 RX clock runs, 3 PRBS locked, 4 power good"
+            "0 TX out of reset, 1 RX out of reset (both for the whole quad), 2 RX clock runs, 3 PRBS locked, 4 power good, 5 PCS block lock (the receiver found where blocks start), 6 PCS high error rate (16 or more bad sync headers in 125 us; the DUT gets local faults while it is set). 5 and 6 are 0 without a PCS"
         }
         "prbs_err" => "receive cycles with a PRBS error since the last clear; stops at 2^32 - 1",
+        "pcs_err" => {
+            "blocks received while locked that the PCS could not decode (a bad sync header, an unknown block type or control code) since the last clear; stops at 2^32 - 1"
+        }
         "refclk" => {
             "cycles of the quad's reference clock; wraps at 2^32. Two reads a known time apart give its frequency"
         }

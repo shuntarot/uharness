@@ -27,6 +27,13 @@
 /// 0 the tool chooses by size. The reader is served from two registers after
 /// the RAM, so a block RAM's slow output never reaches the reader's logic.
 ///
+/// `os_level` counts the beats in the RAM: the beats written, a frame
+/// still coming in included, minus the beats read out of the RAM. The read
+/// pointer reaches the write side a few cycles late, so for those cycles the
+/// count may be a little high, never low. It does not count the up to two
+/// beats the read side has already taken out of the RAM into its registers.
+/// It follows the reset below, so it is 0 after a reset of either side.
+///
 /// A reset of either side resets both, as `MERGE_RESET` does in
 /// `std::async_fifo`: each side keeps its own pointers, so a reset of one side
 /// alone would make the other side's pointer wrong. That happens when one
@@ -50,6 +57,8 @@ pub module frame_fifo #(
     os_ev_frame: output 's logic           , /// A frame was kept
     os_ev_bad  : output 's logic           , /// A frame with tuser was dropped
     os_ev_full : output 's logic           , /// A frame was dropped for want of room
+    /// Beats in the RAM, as the write side sees them: see the note above
+    os_level: output 's logic<$clog2(DEPTH) + 1>,
 
     id_clk   : input  'd clock           ,
     id_rst   : input  'd reset           ,
@@ -185,6 +194,7 @@ pub module frame_fifo #(
     assign os_ev_frame = write && is_tlast && !is_tuser;
     assign os_ev_bad   = write && is_tlast && is_tuser;
     assign os_ev_full  = drop_full;
+    assign os_level    = wp - rp_s;
 
     always_ff (is_clk, srst) {
         if_reset {

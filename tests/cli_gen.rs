@@ -5397,6 +5397,15 @@ fn a_pcs_bundle_gives_the_dut_xgmii_in_the_gt_clocks() {
 
     let map = fs::read_to_string(hns.join("regs.json")).unwrap();
     assert!(map.contains("\"p0_pcs_err\""), "{map}");
+    // regs.md describes the PCS bits of `status` and what `pcs_err` counts.
+    let md = fs::read_to_string(hns.join("regs.md")).unwrap();
+    for want in [
+        "5 PCS block lock",
+        "6 PCS high error rate",
+        "blocks received while locked",
+    ] {
+        assert!(md.contains(want), "{want}\n{md}");
+    }
 }
 
 /// What `gen` refuses about a PCS bundle's clocks and ports, and that each
