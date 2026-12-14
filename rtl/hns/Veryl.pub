@@ -87,3 +87,7 @@ revision = "c1420b639690cb84a90e49d17683c6781ed9170d"
 [[releases]]
 version = "0.16.0"
 revision = "e4468ccf50c4e71f917daaf09acf4a26237aa3ff"
+
+[[releases]]
+version = "0.17.0"
+revision = "6619ea714fedc07dc53c424f88292edcc8f64c41"
